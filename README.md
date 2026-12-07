@@ -77,8 +77,11 @@ open read-only for those old notes (the title says `(+N wypalone)`) and offer
 *Wskaż oryginał…* to link a clean image again; new notes work normally.
 
 Running from source, `workspace/` and `settings.json` sit in the project
-directory. The packaged exe keeps them next to itself (portable) and falls back to
-`%LOCALAPPDATA%\ImageNotes` when that directory is read-only.
+directory. The packaged exe keeps them next to itself, except when it sits in
+Desktop, Downloads or Documents — there the data goes to
+`%LOCALAPPDATA%\ImageNotes` instead, so a copy dropped on the desktop leaves no
+clutter behind. Put an empty `portable.txt` next to the exe to force the
+portable layout anywhere.
 
 PNG or JPEG is a one-line choice in `imagenotes/config.py` (`SAVE_FORMAT`). PNG
 gives sharper text and stays lossless; JPEG writes far faster and much smaller:

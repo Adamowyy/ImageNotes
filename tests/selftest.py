@@ -702,6 +702,44 @@ def test_session(app) -> None:
     panel.hide()
 
 
+# M. where a packaged build keeps its data
+def test_data_root(app) -> None:
+    tmp = ARTIFACTS / "dataroot"
+    if tmp.exists():
+        shutil.rmtree(tmp, ignore_errors=True)
+    home = tmp / "home"
+    desktop = home / "Desktop"
+    desktop.mkdir(parents=True)
+    appdata = tmp / "appdata" / "ImageNotes"
+
+    previous = os.environ.get("USERPROFILE")
+    os.environ["USERPROFILE"] = str(home)
+    try:
+        check("M1 a copy on the Desktop keeps its data in %LOCALAPPDATA%",
+              config._frozen_root(desktop, appdata) == appdata,
+              str(config._frozen_root(desktop, appdata)))
+
+        (desktop / "workspace").mkdir()
+        check("M2 an exe that already has data keeps it beside itself",
+              config._frozen_root(desktop, appdata) == desktop)
+        shutil.rmtree(desktop / "workspace")
+
+        (desktop / "portable.txt").write_text("", encoding="utf-8")
+        check("M3 portable.txt forces the folder next to the exe",
+              config._frozen_root(desktop, appdata) == desktop)
+        (desktop / "portable.txt").unlink()
+
+        tools = tmp / "Tools" / "ImageNotes"
+        tools.mkdir(parents=True)
+        check("M4 any other folder stays portable",
+              config._frozen_root(tools, appdata) == tools)
+    finally:
+        if previous is None:
+            os.environ.pop("USERPROFILE", None)
+        else:
+            os.environ["USERPROFILE"] = previous
+
+
 # L. link a clean original, delete it at once, then restart and edit the old notes
 def test_relink_then_delete_original(app) -> None:
     tmp = ARTIFACTS / "relink"
@@ -909,6 +947,7 @@ def main() -> int:
     test_updater()
     test_session(app)
     test_notes_editable(app)
+    test_data_root(app)
     test_relink_then_delete_original(app)
     test_closing(app)
     if big:

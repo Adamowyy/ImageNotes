@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "ImageNotes"
-VERSION = "1.1.3"
+VERSION = "1.1.4"
 
 # Where the self-updater looks for a newer build
 GITHUB_REPO = "Adamowyy/ImageNotes"
@@ -38,28 +38,54 @@ def _is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
-def _is_writable(folder: Path) -> bool:
-    try:
-        probe = folder / ".imagenotes_write_test"
-        probe.write_text("x", encoding="utf-8")
-        probe.unlink()
+SETTINGS_NAME = "settings.json"
+
+# A copy of the exe dropped on the Desktop must not leave a workspace there
+_PERSONAL_NAMES = {"desktop", "pulpit", "downloads", "pobrane", "documents", "dokumenty"}
+
+
+def _is_personal_folder(folder: Path) -> bool:
+    """Desktop / Downloads / Documents in any language, by name or by known path"""
+    if folder.name.lower() in _PERSONAL_NAMES:
         return True
-    except Exception:
+    home = os.environ.get("USERPROFILE") or os.environ.get("HOME")
+    if not home:
         return False
+    for sub in ("Desktop", "Pulpit", "Downloads", "Pobrane", "Documents", "Dokumenty"):
+        try:
+            if Path(home, sub).resolve() == folder:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _local_appdata() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+    return base / APP_NAME
+
+
+def _frozen_root(exe_dir: Path, appdata: Path) -> Path:
+    """Where the data folder goes for a packaged exe"""
+    if (exe_dir / "portable.txt").exists():
+        return exe_dir
+    if (exe_dir / "workspace").is_dir() or (exe_dir / SETTINGS_NAME).exists():
+        return exe_dir                 # the data already lives next to the exe
+    if _is_personal_folder(exe_dir):
+        return appdata
+    return exe_dir
 
 
 def _data_root() -> Path:
     """Directory holding user data (workspace + settings)"""
     if _is_frozen():
         exe_dir = Path(sys.executable).resolve().parent
-        if _is_writable(exe_dir):
-            return exe_dir
-        fallback = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / APP_NAME
+        root = _frozen_root(exe_dir, _local_appdata())
         try:
-            fallback.mkdir(parents=True, exist_ok=True)
+            root.mkdir(parents=True, exist_ok=True)
         except Exception:
-            pass
-        return fallback
+            root = _local_appdata()
+        return root
     return Path(__file__).resolve().parent.parent
 
 
