@@ -42,14 +42,18 @@ Requirements: 64-bit Windows. **The interface is in Polish.**
 - **Right mouse button** (hold) pans, **wheel** zooms under the cursor,
   `Ctrl+0` fits the image to the window, arrow keys pan, `F11` toggles full screen.
 - Tools: `V` select/move, `T` text, `A` arrow, `X` cross, `C` checkmark,
-  `B` freehand. Colour, line width, text size and angle live in the panel in the
-  top-right corner; the sliders also edit the annotation you have selected, as one
+  `B` freehand, `E` eraser. Colour, line width, text size and angle live in the panel
+  in the top-right corner; the sliders also edit the annotation you have selected, as one
   undo step per drag.
+- The **eraser** wipes whatever note you drag it across, old ones included, and one
+  stroke is one undo step.
 - `Alt` + drag moves an annotation in any mode, double-clicking a text edits it,
-  `Del` deletes the selection, `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo.
+  `Del` deletes the selection, `F2` renames the open image, `Ctrl+Z` / `Ctrl+Shift+Z`
+  undo and redo.
 - `Ctrl+O` opens an image, `Ctrl+S` saves immediately. You can also drop an image
   onto the window or onto the desktop shortcut.
-- The bubble in the top-left corner lists the images you edited recently.
+- The bubble in the top-left corner lists the images you edited recently. The `⋯`
+  next to an entry renames it, clones it, reveals the folder or deletes the project.
 
 ## Saving
 
@@ -62,6 +66,11 @@ Your original image is only ever read. Everything else goes into `workspace/`:
   notes editable objects again when you reopen the image, instead of pixels you
   can no longer move.
 - `.thumbs/`: thumbnails for the recent-images bubble.
+- `.base/<name>-<hash>.png`: a copy of the image **without** any annotations, written
+  once after the first save. That is what keeps your notes editable as objects after
+  you delete the original file, which is the usual workflow here. A project opened
+  without this copy (older versions never made one) shows "notatki wypalone" and
+  offers *Wskaż oryginał…* to link the clean image again.
 
 Running from source, `workspace/` and `settings.json` sit in the project
 directory. The packaged exe keeps them next to itself (portable) and falls back to
@@ -71,10 +80,20 @@ PNG or JPEG is a one-line choice in `imagenotes/config.py` (`SAVE_FORMAT`). PNG
 gives sharper text and stays lossless; JPEG writes far faster and much smaller:
 on a 10k map roughly 1 s / 21 MB against 6 s / 145 MB for PNG.
 
+## Updates
+
+The app checks `Adamowyy/ImageNotes` releases once every 12 hours and puts an
+*Update* pill in the panel when a newer build exists. One click downloads the
+release, verifies its SHA-256, swaps `ImageNotes.exe` and restarts; if the new
+build does not come up, the old one is put back automatically. Running from source
+it opens the release page instead. `python tools/publish_release.py` uploads the
+exe, the portable ZIP and their `.sha256` files.
+
 ## Layout
 
 ```
-imagenotes/   window, canvas, annotation model, document, storage, overlays, config
+imagenotes/   window, canvas, annotation model, document, storage, overlays,
+              icons (vector glyphs), updater, update_ui, config
 tools/        icon generator, desktop shortcut, exe build, release publishing
 tests/        selftest.py, visual_check.py
 docs/         screenshot
@@ -135,4 +154,9 @@ przesuwa po zdjęciu, kółko przybliża pod kursorem, a notatki zapisują się 
 Oryginalne zdjęcie jest **tylko czytane**. Wypalony obraz z notatkami leży
 w `workspace/` i jest nadpisywany po każdej edycji, a obok niego plik `.json`
 z listą notatek, dzięki temu po ponownym otwarciu zdjęcia edytujesz notatki,
-a nie rysunek. Szczegóły i skróty klawiszowe wyżej, w części angielskiej.
+a nie rysunek. Osobna kopia bez notatek ląduje w `workspace/.base/` — dlatego
+notatki da się dalej przesuwać i **gumować** (klawisz `E`) nawet po usunięciu
+oryginalnego pliku. Lista ostatnich zdjęć (kółko w lewym górnym rogu) ma przy
+każdym wpisie menu `⋯`: zmiana nazwy, duplikat, pokazanie folderu i usunięcie.
+Program sam sprawdza wydania na GitHubie i podmienia się jednym kliknięciem.
+Szczegóły i skróty klawiszowe wyżej, w części angielskiej.

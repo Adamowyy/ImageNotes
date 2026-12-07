@@ -1,4 +1,4 @@
-"""Paths, user settings and build-time constants."""
+"""Paths, user settings and build-time constants; portable next to the exe"""
 
 from __future__ import annotations
 
@@ -8,17 +8,22 @@ import sys
 from pathlib import Path
 
 APP_NAME = "ImageNotes"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
-# --- Author (signature in source, UI, saved-file metadata and exe properties) ---
+# Where the self-updater looks for a newer build
+GITHUB_REPO = "Adamowyy/ImageNotes"
+PROJECT_URL = f"https://github.com/{GITHUB_REPO}"
+RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+APP_EXE_NAME = f"{APP_NAME}.exe"
+
+# Author: signature in source, UI, saved-file metadata and exe properties
 AUTHOR = "Adam Warzecha"
 YEAR = "2026"
 COPYRIGHT = f"Copyright (c) {YEAR} {AUTHOR}"
 AUTHOR_LINE = f"\u00a9 {YEAR} {AUTHOR}"
 AUTHOR_CREDIT = f"by {AUTHOR}"          # "by Adam Warzecha" in the window title
 
-# Written into every saved file (PNG tEXt, JPEG comment). ASCII only: PNG tEXt is
-# Latin-1, so other characters can be rejected.
+# Written into every saved file (PNG tEXt, JPEG comment); PNG tEXt is Latin-1
 IMAGE_METADATA = {
     "Author": AUTHOR,
     "Artist": AUTHOR,
@@ -44,7 +49,7 @@ def _is_writable(folder: Path) -> bool:
 
 
 def _data_root() -> Path:
-    """Directory holding user data (workspace + settings)."""
+    """Directory holding user data (workspace + settings)"""
     if _is_frozen():
         exe_dir = Path(sys.executable).resolve().parent
         if _is_writable(exe_dir):
@@ -59,7 +64,7 @@ def _data_root() -> Path:
 
 
 def _assets_root() -> Path:
-    """Icon directory: the PyInstaller unpack dir in a frozen build."""
+    """Icon directory: the PyInstaller unpack dir in a frozen build"""
     bundle = getattr(sys, "_MEIPASS", None)
     if bundle:
         return Path(bundle) / "assets"
@@ -71,16 +76,20 @@ PROJECT_ROOT = APP_ROOT          # kept for older references
 ASSETS_DIR = _assets_root()
 FROZEN = _is_frozen()
 
-# Scratch directory: the baked image with its annotations lands here, overwritten on every edit
+# Scratch dir: the baked image lands here, overwritten on every edit
 WORKSPACE_DIR = PROJECT_ROOT / "workspace"
 THUMBS_DIR = WORKSPACE_DIR / ".thumbs"
+# Clean copy of the image without annotations, so notes stay editable once the
+# original file is gone
+BASE_DIR = WORKSPACE_DIR / ".base"
 
 SETTINGS_FILE = PROJECT_ROOT / "settings.json"
 
 # Suffixes QImage decodes natively
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
 
-# Saving a big map (10234x8314, 325 MB in RAM): PNG 20 about 50 s / 128 MB, JPEG 90 about 1.1 s / 21 MB. For PNG a higher "quality" means less zlib work, so the write is faster and the file larger.
+# PNG quality is inverted: higher means less zlib compression, faster and bigger
+# Measured on a 10234x8314 map: PNG 85 ~6 s/145 MB, JPEG 92 ~1.1 s/21 MB
 SAVE_FORMAT = "PNG"            # "PNG" (lossless, sharp text) or "JPEG" (much faster)
 SAVE_QUALITY = 85              # PNG: 85 ~ 6 s/145 MB · JPEG: 92 ~ 1.1 s/21 MB
 SAVE_SUFFIX = ".png" if SAVE_FORMAT.upper() == "PNG" else ".jpg"
@@ -89,6 +98,7 @@ AUTOSAVE_DELAY_MS = 2000       # debounce after the last edit
 THUMB_PX = 320                 # longest side of the recent-images thumbnail
 PYRAMID_MIN_PX = 1024          # mipmap levels are built until the longest side drops below this
 
+# Qt 6 refuses images over 256 MB, and the 10234x8314 map needs 325 MB
 QIMAGE_ALLOC_LIMIT_MB = 4096
 
 # --- Tool defaults --------------------------------------------------------
@@ -106,18 +116,20 @@ DEFAULTS = {
     "text_size": DEFAULT_TEXT_SIZE,
     "angle": DEFAULT_ANGLE,
     "window": [1500, 950],
+    "session": {},          # last image + zoom + centre, reopened on start
 }
 
 
 def ensure_dirs() -> None:
-    """Create the working directories (safe to call repeatedly)."""
+    """Create the working directories (safe to call repeatedly)"""
     WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
     THUMBS_DIR.mkdir(parents=True, exist_ok=True)
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def load_settings() -> dict:
-    """Read settings.json, filling in every missing key with its default."""
+    """Read settings.json, filling in every missing key with its default"""
     data = dict(DEFAULTS)
     try:
         if SETTINGS_FILE.exists():
@@ -131,7 +143,7 @@ def load_settings() -> dict:
 
 
 def save_settings(data: dict) -> None:
-    """Write the settings; a failed write is not fatal."""
+    """Write the settings; a failed write is not fatal"""
     try:
         SETTINGS_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     except Exception:

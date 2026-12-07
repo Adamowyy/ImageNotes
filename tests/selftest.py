@@ -1,4 +1,4 @@
-"""ImageNotes self-test: the model, interaction, autosave and performance, for real."""
+"""Self-test: model, interaction, autosave and performance, never the real workspace"""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, QSize, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QImageReader, QMouseEvent, QPainter, QPen, QWheelEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from imagenotes import config, storage  # noqa: E402
+from imagenotes import config, storage, updater  # noqa: E402
 from imagenotes.annotations import (  # noqa: E402
     KIND_ARROW,
     KIND_CHECK,
@@ -30,6 +30,7 @@ from imagenotes.canvas import (  # noqa: E402
     TOOL_ARROW,
     TOOL_CHECK,
     TOOL_CROSS,
+    TOOL_ERASE,
     TOOL_SELECT,
     TOOL_STROKE,
     TOOL_TEXT,
@@ -66,6 +67,7 @@ def setup_temp_dirs() -> Path:
     (base / "workspace" / ".thumbs").mkdir(parents=True, exist_ok=True)
     config.WORKSPACE_DIR = base / "workspace"
     config.THUMBS_DIR = base / "workspace" / ".thumbs"
+    config.BASE_DIR = base / "workspace" / ".base"
     config.SETTINGS_FILE = base / "settings.json"
     config.ensure_dirs()
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
@@ -150,8 +152,7 @@ def test_model() -> dict:
     yellow = has_color(500, 70, 620, 180, lambda c: c.red() > 190 and c.green() > 170 and c.blue() < 120)
     check("A5 render: text/arrow/cross visible in the pixels", red and green and yellow)
 
-    # arrow head: the shaft must not stick out past the tip (a rounded line cap
-    # poked through a head that tapers down to nothing)
+    # arrow head: the shaft must not poke past the tip
     tip_img = QImage(1000, 220, QImage.Format.Format_ARGB32)
     tip_img.fill(Qt.GlobalColor.white)
     arrow = Annotation(kind=KIND_ARROW, p1=QPointF(60, 110), p2=QPointF(900, 110), color="#ff2d2d", width=40)
@@ -394,7 +395,7 @@ def test_window(app) -> None:
     app.processEvents()
 
 
-# F. performance on a large image (12000x8000, 384 MB in RAM) and the Qt limit
+# F. performance on a large image (12000x8000, 384 MB) and the Qt limit
 def test_big_image(app) -> None:
     big = QImage(12000, 8000, QImage.Format.Format_ARGB32)
     big.fill(QColor("#eef0f3"))
@@ -473,6 +474,229 @@ def test_big_image(app) -> None:
           f"frame zoom {t_paint:.1f}ms · frame fit {t_paint_fit:.1f}ms · save {t_save:.2f}s\n", flush=True)
 
 
+# G. projects: notes stay editable after the original is gone, eraser, rename, clone, delete
+def test_projects(app) -> None:
+    tmp = ARTIFACTS / "projects"
+    tmp.mkdir(parents=True, exist_ok=True)
+    src = make_sample_image(tmp / "plan.png", 1400, 900)
+
+    saver = Saver()
+    saved: list = []
+    saver.saved.connect(lambda key, ok, message: saved.append(ok))
+    img = QImage(str(src)).convertToFormat(QImage.Format.Format_ARGB32)
+    doc = Document(src, img, [
+        Annotation(kind=KIND_TEXT, p1=QPointF(120, 140), text="stara notatka", size=52, color="#ff2d2d"),
+        Annotation(kind=KIND_ARROW, p1=QPointF(400, 300), p2=QPointF(700, 420), width=12, color="#2bff5a"),
+    ])
+    saver.submit(make_job(doc))
+    wait_for(lambda: bool(saved), 30, app)
+    saver.shutdown(5)
+
+    base = storage.find_base(doc.key)
+    check("G1 a clean copy of the image is kept for later edits", base is not None, str(base))
+
+    # the user deletes the original right after the first save, as usual
+    src.unlink()
+    reopened = storage.entry_for_file(doc.work)
+    check("G2 a workspace image reopens as its own project", reopened.key == doc.key,
+          f"{reopened.key} vs {doc.key}")
+
+    loaded: list = []
+    loader = ImageLoader(doc.work)
+    loader.loaded.connect(lambda d: loaded.append(d))
+    loader.failed.connect(lambda m: loaded.append(m))
+    loader.start()
+    wait_for(lambda: bool(loaded), 60, app)
+    doc2 = loaded[0] if loaded and isinstance(loaded[0], Document) else None
+    check("G3 old notes come back as objects, not pixels",
+          isinstance(doc2, Document) and len(doc2.annotations) == 2 and not doc2.flat,
+          f"{len(doc2.annotations)} notes" if isinstance(doc2, Document) else str(loaded[:1]))
+
+    # eraser: wipe an old text, then an old arrow
+    canvas = CanvasWidget()
+    canvas.resize(900, 600)
+    canvas.show()
+    canvas.set_document(doc2)
+    before = len(doc2.annotations)
+    canvas.set_tool(TOOL_ERASE)
+    pt = canvas.to_screen(QPointF(200, 160))
+    canvas.mousePressEvent(mouse_event(QEvent.Type.MouseButtonPress, pt))
+    canvas.mouseReleaseEvent(mouse_event(QEvent.Type.MouseButtonRelease, pt))
+    erased = before - len(doc2.annotations)
+    canvas.undo()
+    check("G4 eraser removes an old annotation and undo brings it back",
+          erased >= 1 and len(doc2.annotations) == before, f"erased={erased}")
+
+    pt = canvas.to_screen(QPointF(550, 360))
+    canvas.mousePressEvent(mouse_event(QEvent.Type.MouseButtonPress, pt))
+    canvas.mouseReleaseEvent(mouse_event(QEvent.Type.MouseButtonRelease, pt))
+    check("G5 eraser works on shapes too", len(doc2.annotations) == before - 1,
+          f"{len(doc2.annotations)} left")
+    canvas.undo()
+
+    # A real drag with the left button held: the brush has to follow the cursor and
+    # one stroke has to wipe every note it crosses. This is the case that used to
+    # freeze, because the ring only tracked the mouse when no drag was running.
+    canvas.set_tool(TOOL_ERASE)
+    start = canvas.to_screen(QPointF(140, 150))
+    end = canvas.to_screen(QPointF(660, 400))
+    canvas.mousePressEvent(mouse_event(QEvent.Type.MouseButtonPress, start))
+    for index in range(1, 21):
+        t = index / 20.0
+        pt = QPointF(start.x() + (end.x() - start.x()) * t,
+                     start.y() + (end.y() - start.y()) * t)
+        canvas.mouseMoveEvent(mouse_event(QEvent.Type.MouseMove, pt))
+    ring = QPointF(canvas._hover) if canvas._hover is not None else QPointF(-1, -1)
+    canvas.mouseReleaseEvent(mouse_event(QEvent.Type.MouseButtonRelease, end))
+    check("G9 one eraser drag wipes what it crosses and the ring follows the cursor",
+          not doc2.annotations and abs(ring.x() - end.x()) < 1 and abs(ring.y() - end.y()) < 1,
+          f"{len(doc2.annotations)} left, ring {ring.x():.0f},{ring.y():.0f} vs mouse {end.x():.0f},{end.y():.0f}")
+    canvas.undo()
+
+    # Right-button pan in the middle of a stroke: the wiped notes stay wiped
+    canvas.set_tool(TOOL_ERASE)
+    pt = canvas.to_screen(QPointF(150, 155))
+    canvas.mousePressEvent(mouse_event(QEvent.Type.MouseButtonPress, pt))
+    canvas.mousePressEvent(mouse_event(QEvent.Type.MouseButtonPress, pt, Qt.MouseButton.RightButton))
+    canvas.mouseReleaseEvent(mouse_event(QEvent.Type.MouseButtonRelease, pt, Qt.MouseButton.RightButton))
+    check("G10 panning mid-stroke keeps what the eraser already removed",
+          len(doc2.annotations) == before - 1 and canvas.can_undo,
+          f"{len(doc2.annotations)} left")
+    canvas.undo()
+
+    # rename, clone, delete
+    renamed = storage.rename_entry(reopened, "Mapa dzia\u0142ki")
+    shown = storage.entry_for_key(doc.key)
+    check("G6 rename changes the name shown in the panel",
+          renamed and shown is not None and shown.display_name == "Mapa dzia\u0142ki",
+          shown.display_name if shown else "missing")
+
+    copy = storage.duplicate_entry(reopened)
+    clone_notes = len(storage.read_annotations(copy.sidecar)) if copy else 0
+    check("G7 duplicate makes a new project with the same notes",
+          copy is not None and copy.key != doc.key and copy.work.exists() and clone_notes == before,
+          f"{copy.key if copy else 'none'}, {clone_notes} notes")
+
+    removed = storage.delete_entry(copy) if copy is not None else []
+    check("G8 delete removes the files of a project",
+          bool(removed) and not copy.work.exists() and storage.entry_for_key(copy.key) is None,
+          f"{len(removed)} files")
+
+
+# H. updater: release parsing, version comparison and a verified download
+def test_updater() -> None:
+    data = {
+        "tag_name": "v1.1.0",
+        "html_url": "https://github.com/Adamowyy/ImageNotes/releases/tag/v1.1.0",
+        "body": "notes",
+        "assets": [
+            {"name": "ImageNotes.exe", "browser_download_url": "https://example.com/a.exe"},
+            {"name": "ImageNotes.exe.sha256", "browser_download_url": "https://example.com/a.sha256"},
+        ],
+    }
+    release = updater.parse_release(data)
+    check("H1 release parsing (tag, exe, checksum)",
+          bool(release) and release["version"] == "1.1.0"
+          and release["exe"].endswith("a.exe") and release["sha256"].endswith("a.sha256"))
+    check("H2 version comparison",
+          updater.is_newer("1.10.0") and not updater.is_newer(config.VERSION)
+          and not updater.is_newer("0.9"))
+
+    tmp = ARTIFACTS / "update"
+    tmp.mkdir(parents=True, exist_ok=True)
+    payload = tmp / "fake.exe"
+    payload.write_bytes(b"MZ" + b"0" * 64)
+    digest = updater.file_sha256(payload)
+    sum_file = tmp / "fake.exe.sha256"
+    sum_file.write_text(digest + "\n", encoding="utf-8")
+    dest = tmp / "down" / "ImageNotes-9.9.9.exe"
+    try:
+        updater.download_asset(payload.as_uri(), dest, sum_file.as_uri())
+        ok = dest.exists() and dest.read_bytes()[:2] == b"MZ"
+    except Exception as exc:      # pragma: no cover - error path
+        ok = False
+        print("   download error:", exc)
+    check("H3 the download is verified and is an exe", ok)
+
+    sum_file.write_text("0" * 64, encoding="utf-8")
+    try:
+        updater.download_asset(payload.as_uri(), dest, sum_file.as_uri())
+        refused = False
+    except updater.UpdaterError:
+        refused = True
+    check("H4 a damaged download is refused", refused)
+
+
+# I. session restore and the compact tool panel
+def test_session(app) -> None:
+    tmp = ARTIFACTS / "session"
+    tmp.mkdir(parents=True, exist_ok=True)
+    src = make_sample_image(tmp / "session.png", 1600, 1000)
+
+    saver = Saver()
+    saved: list = []
+    saver.saved.connect(lambda key, ok, message: saved.append(ok))
+    img = QImage(str(src)).convertToFormat(QImage.Format.Format_ARGB32)
+    doc = Document(src, img, [
+        Annotation(kind=KIND_TEXT, p1=QPointF(200, 200), text="sesja", size=90, color="#ff2d2d"),
+    ])
+    saver.submit(make_job(doc))
+    wait_for(lambda: bool(saved), 30, app)
+    saver.shutdown(5)
+
+    # canvas view round-trip
+    canvas = CanvasWidget()
+    canvas.resize(900, 600)
+    canvas.show()
+    canvas.set_document(Document(src, img, []))
+    canvas.zoom_to(2.0, QPointF(300, 200))
+    state = canvas.view_state()
+    canvas.fit()
+    canvas.set_view(state["scale"], state["x"], state["y"])
+    after = canvas.view_state()
+    drift = max(abs(state["x"] - after["x"]), abs(state["y"] - after["y"]))
+    check("I1 view state round-trip (zoom + the point in the middle)",
+          abs(state["scale"] - after["scale"]) < 1e-6 and drift < 0.5,
+          f"scale {after['scale']:.3f}, drift {drift:.1f}px")
+
+    # the window reopens the last image with its view
+    settings = dict(config.DEFAULTS)
+    settings["update_checked_at"] = time.time()
+    settings["session"] = {"key": doc.key, "scale": 1.75, "x": 500.0, "y": 300.0}
+    window = MainWindow(settings, None)
+    window.resize(1200, 800)
+    window.show()
+    loaded = wait_for(lambda: window.canvas.document is not None, 40, app)
+    doc_open = window.canvas.document
+    check("I2 the last edited image opens by itself with its zoom and position",
+          loaded and doc_open is not None and doc_open.key == doc.key
+          and abs(window.canvas.scale - 1.75) < 1e-3,
+          f"{doc_open.key if doc_open else 'none'}, scale {window.canvas.scale:.3f}")
+    check("I3 the restored notes are editable objects",
+          doc_open is not None and len(doc_open.annotations) == 1)
+
+    window.close()
+    app.processEvents()
+    remembered = settings.get("session") or {}
+    check("I4 closing remembers the image and the view",
+          remembered.get("key") == doc.key and "scale" in remembered, str(remembered)[:80])
+
+    # the compact panel: one row of equal tool buttons
+    from imagenotes.overlay import ToolPanel
+    panel = ToolPanel()
+    panel.show()
+    app.processEvents()
+    panel.adjustSize()
+    app.processEvents()
+    rows = {btn.y() for btn in panel._tool_buttons.values()}
+    widths = {btn.width() for btn in panel._tool_buttons.values()}
+    check("I5 the tool buttons form a single row of equal width",
+          len(rows) == 1 and len(widths) == 1 and len(panel._tool_buttons) == 7,
+          f"rows={len(rows)}, widths={widths}, tools={len(panel._tool_buttons)}")
+    check("I6 the panel is compact", panel.height() < 400, f"{panel.height()} px")
+    panel.hide()
+
+
 def main() -> int:
     big = "--no-big" not in sys.argv
     setup_temp_dirs()
@@ -484,6 +708,9 @@ def main() -> int:
     test_canvas()
     test_autosave(app)
     test_window(app)
+    test_projects(app)
+    test_updater()
+    test_session(app)
     if big:
         test_big_image(app)
 

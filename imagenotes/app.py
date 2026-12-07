@@ -1,4 +1,4 @@
-"""Application bootstrap: single instance, dark theme, image passed on the command line."""
+"""Bootstrap: single instance, dark theme, image path from the command line"""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from PySide6.QtGui import QColor, QIcon, QPalette
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
-from . import config, storage
+from . import config, storage, updater
 from .window import MainWindow
 
 IPC_NAME = os.environ.get("IMAGENOTES_IPC") or f"ImageNotes-{os.environ.get('USERNAME', 'user')}"
@@ -20,7 +20,7 @@ IPC_TIMEOUT_MS = 400
 
 
 def _target_from_args(argv: List[str]) -> Optional[Path]:
-    """Pull the image path out of the arguments (also handles `--open <file>`)."""
+    """Pull the image path out of the arguments (also handles `--open <file>`)"""
     args = list(argv)
     if "--open" in args:
         index = args.index("--open")
@@ -38,7 +38,7 @@ def _target_from_args(argv: List[str]) -> Optional[Path]:
 
 
 def _send_to_running_instance(target: Optional[Path]) -> bool:
-    """Hand the path to a running instance. True = delivered, so exit now."""
+    """Hand the path to a running instance. True = delivered, so exit now"""
     socket = QLocalSocket()
     socket.connectToServer(IPC_NAME)
     if not socket.waitForConnected(IPC_TIMEOUT_MS):
@@ -52,7 +52,7 @@ def _send_to_running_instance(target: Optional[Path]) -> bool:
 
 
 def _start_ipc_server(window: MainWindow) -> Optional[QLocalServer]:
-    """Local socket server: another launch only opens its image here."""
+    """Local socket server: another launch only opens its image here"""
     try:
         QLocalServer.removeServer(IPC_NAME)   # socket orphaned by an earlier crash
         server = QLocalServer(window)
@@ -81,7 +81,7 @@ def _start_ipc_server(window: MainWindow) -> Optional[QLocalServer]:
 
 
 def _dark_palette() -> QPalette:
-    """Dark Fusion palette, so dialogs do not flash white."""
+    """Dark Fusion palette, so dialogs do not flash white"""
     palette = QPalette()
     base = QColor(26, 27, 31)
     alt = QColor(36, 38, 43)
@@ -107,6 +107,7 @@ def _dark_palette() -> QPalette:
 def main(argv: Optional[List[str]] = None) -> int:
     config.ensure_dirs()
     storage.cleanup_temp_files()   # a crash may have left .tmp files behind
+    updater.write_start_marker()   # proof for the swap script that this build runs
     args = list(sys.argv if argv is None else argv)
     target = _target_from_args(args)
 

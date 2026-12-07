@@ -1,23 +1,27 @@
-"""Main window: the canvas plus its floating overlays, autosave, drag & drop and shortcuts."""
+"""Main window: canvas, floating overlays, autosave, drag and drop, shortcuts"""
 
 from __future__ import annotations
 
+import os
+import shutil
 import time
 from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QPoint, QTimer, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
-from PySide6.QtWidgets import QFileDialog, QMainWindow, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QMainWindow, QMessageBox
 
-from . import config, document, storage
+from . import config, document, storage, update_ui, updater
 from .canvas import TOOL_ARROW, TOOL_CHECK, TOOL_CROSS, TOOL_SELECT, TOOL_STROKE, TOOL_TEXT, CanvasWidget
 from .document import ImageLoader
 from .overlay import RecentBubble, RecentPopup, ToolPanel
 
+UPDATE_CHECK_INTERVAL_S = 12 * 3600
+
 
 class MainWindow(QMainWindow):
-    """Minimal window: just the image and two floating overlays."""
+    """Minimal window: just the image and two floating overlays"""
 
     def __init__(self, settings: dict, initial_path: Optional[Path] = None, parent=None):
         super().__init__(parent)
@@ -42,6 +46,10 @@ class MainWindow(QMainWindow):
         self.saver = document.Saver(self)
         self.saver.saved.connect(self._on_saved)
         self._loader: Optional[ImageLoader] = None
+        self._check_thread: Optional[update_ui.CheckThread] = None
+        self._download_thread = None
+        self._pending_release: Optional[dict] = None
+        self._pending_view: Optional[dict] = None
 
         self._autosave = QTimer(self)
         self._autosave.setSingleShot(True)
@@ -55,6 +63,10 @@ class MainWindow(QMainWindow):
 
         if initial_path is not None:
             self.open_image(initial_path)
+        else:
+            QTimer.singleShot(0, self._restore_session)
+
+        QTimer.singleShot(1200, self._after_start)
 
     # --- signal wiring ---------------------------------------------------
     def _wire(self) -> None:
@@ -77,11 +89,20 @@ class MainWindow(QMainWindow):
         self.panel.deleteRequested.connect(self.canvas.delete_selection)
         self.panel.saveRequested.connect(lambda: self._save_now(force=True))
         self.panel.fitRequested.connect(self.canvas.fit)
+        self.panel.updateRequested.connect(lambda: self.check_updates(manual=True))
+        self.panel.pickRequested.connect(self.choose_file)
+        self.panel.recentRequested.connect(self._show_recent_popup)
+        self.panel.folderRequested.connect(self.open_workspace_folder)
+        self.panel.relinkRequested.connect(self.relink_base)
 
         self.bubble.clickedBubble.connect(self._show_recent_popup)
         self.popup.openRequested.connect(self.open_image)
         self.popup.pickRequested.connect(self.choose_file)
         self.popup.folderRequested.connect(self.open_workspace_folder)
+        self.popup.renameRequested.connect(self.rename_entry)
+        self.popup.duplicateRequested.connect(self.duplicate_entry)
+        self.popup.deleteRequested.connect(self.delete_entry)
+        self.popup.revealRequested.connect(self.reveal_entry)
 
     def _build_shortcuts(self) -> None:
         def sc(sequence: str, slot) -> None:
@@ -98,6 +119,7 @@ class MainWindow(QMainWindow):
         sc("Ctrl+=", self.canvas.zoom_in)
         sc("Ctrl+-", self.canvas.zoom_out)
         sc("F11", self._toggle_fullscreen)
+        sc("F2", self.rename_current)
 
     # --- editing / saving ------------------------------------------------
     def _on_edited(self) -> None:
@@ -117,7 +139,7 @@ class MainWindow(QMainWindow):
         self.canvas.redo()
 
     def _save_now(self, force: bool = False) -> None:
-        """Write the working file. Nothing changed means nothing to write (force = Ctrl+S / button)."""
+        """Writes the working file; nothing changed means nothing to write, unless forced"""
         doc = self.canvas.document
         if doc is None:
             return
@@ -133,13 +155,42 @@ class MainWindow(QMainWindow):
             if ok:
                 doc.dirty = False
                 doc.saved_at = time.time()
+                doc.flat = doc.flat and not storage.find_base(doc.key)
             self.panel.set_state("saved" if ok else "error", message)
+            if ok and doc.flat:
+                self._show_baked_notice(doc)
+            self._update_title()
         if ok:
             self._refresh_bubble(reffresh=True)
         else:
             print(f"[ImageNotes] błąd zapisu ({key}): {message}")
 
     # --- opening images --------------------------------------------------
+    def _remember_session(self) -> None:
+        """Store the image on screen plus its zoom and centre for the next launch"""
+        doc = self.canvas.document
+        if doc is None:
+            return
+        state = self.canvas.view_state()
+        self.settings["session"] = {
+            "key": doc.key,
+            "scale": round(float(state["scale"]), 6),
+            "x": round(float(state["x"]), 1),
+            "y": round(float(state["y"]), 1),
+        }
+
+    def _restore_session(self) -> None:
+        """Reopen the image that was open when the app was closed last time"""
+        if self.canvas.document is not None:
+            return
+        session = self.settings.get("session") or {}
+        key = str(session.get("key") or "")
+        entry = storage.entry_for_key(key) if key else storage.last_entry()
+        if entry is None or not entry.open_target.exists():
+            return
+        self._pending_view = session if key and key == entry.key else None
+        self.open_image(entry.open_target)
+
     def open_image(self, path) -> None:
         path = Path(str(path))
         if not path.exists():
@@ -148,13 +199,15 @@ class MainWindow(QMainWindow):
         if path.suffix.lower() not in config.IMAGE_SUFFIXES:
             self._warn(f"Nieobsługiwany format pliku:\n{path.name}")
             return
+        entry = storage.entry_for_file(path)
         current = self.canvas.document
-        if current is not None and current.key == storage.slug_for(path):
+        if current is not None and current.key == entry.key:
             self._raise()
             return
 
+        self._remember_session()
         self._save_now()  # close the previous image (the write happens in the background)
-        self.canvas.set_message(f"Wczytuj\u0119 {path.name}\u2026")
+        self.canvas.set_message(f"Wczytuję {path.name}…")
         self.panel.set_state("idle", str(path))
         self._loader = ImageLoader(path, self)
         self._loader.loaded.connect(self._on_loaded)
@@ -165,16 +218,32 @@ class MainWindow(QMainWindow):
     def _on_loaded(self, doc) -> None:
         self.canvas.set_document(doc)
         self.panel.set_state("idle", str(doc.work))
+        if doc.flat:
+            self._show_baked_notice(doc)
+        else:
+            self.panel.set_notice("")
+            self.panel.set_relink(None)
         self._refresh_bubble()
         self._reposition_overlays()
         self._update_title()
         self._raise()
+        view, self._pending_view = self._pending_view, None
+        if view and str(view.get("key") or "") == doc.key:
+            self.canvas.set_view(view.get("scale", 0), view.get("x", 0), view.get("y", 0))
+            self._update_title()
+
+    def _show_baked_notice(self, doc) -> None:
+        """The image carries burned-in notes: offer to link the clean original"""
+        self.panel.set_notice(
+            "Notatki wypalone w obrazie \u2014 wska\u017c orygina\u0142, aby je edytowa\u0107.",
+        )
+        self.panel.set_relink("Wskaż oryginał…")
 
     def _on_load_failed(self, message: str) -> None:
         if self.canvas.document is None:
             self.canvas.set_message(
-                "Nie uda\u0142o si\u0119 otworzy\u0107 zdj\u0119cia.\n"
-                "Przeci\u0105gnij plik tutaj lub wybierz z listy w lewym g\u00f3rnym rogu."
+                "Nie udało się otworzyć zdjęcia.\n"
+                "Przeciągnij plik tutaj lub wybierz z listy w lewym górnym rogu."
             )
         else:
             self.canvas.set_message("")
@@ -184,7 +253,7 @@ class MainWindow(QMainWindow):
         last_dir = self.settings.get("last_dir") or str(Path.home() / "Desktop")
         pattern = " ".join(f"*{s}" for s in sorted(config.IMAGE_SUFFIXES))
         path, _ = QFileDialog.getOpenFileName(
-            self, "Wybierz zdj\u0119cie", last_dir, f"Zdj\u0119cia ({pattern});;Wszystkie pliki (*)"
+            self, "Wybierz zdjęcie", last_dir, f"Zdjęcia ({pattern});;Wszystkie pliki (*)"
         )
         if path:
             self.settings["last_dir"] = str(Path(path).parent)
@@ -194,6 +263,193 @@ class MainWindow(QMainWindow):
     def open_workspace_folder(self) -> None:
         config.ensure_dirs()
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(config.WORKSPACE_DIR)))
+
+    # --- project management ----------------------------------------------
+    def _refresh_popup(self) -> None:
+        """Rebuild the open list so a rename or a delete shows up immediately"""
+        if self.popup.isVisible():
+            self.popup.set_entries(storage.recent_entries(8))
+            self.popup.adjustSize()
+
+    def rename_entry(self, entry: storage.RecentEntry) -> None:
+        title, ok = QInputDialog.getText(
+            self, "Zmień nazwę", f"Nazwa dla „{entry.display_name}”:",
+            text=entry.stem,
+        )
+        if not ok:
+            return
+        title = title.strip()
+        if not title:
+            return
+        if not storage.rename_entry(entry, title):
+            self._warn("Nie udało się zmienić nazwy — brak pliku notatek.")
+            return
+        doc = self.canvas.document
+        if doc is not None and doc.key == entry.key:
+            doc.entry.title = title
+            self._update_title()
+        self._refresh_popup()
+        self._refresh_bubble()
+
+    def rename_current(self) -> None:
+        doc = self.canvas.document
+        if doc is None:
+            return
+        self.rename_entry(doc.entry)
+
+    def duplicate_entry(self, entry: storage.RecentEntry) -> None:
+        doc = self.canvas.document
+        if doc is not None and doc.key == entry.key:
+            self._save_now(force=True)      # clone the notes as they are on screen now
+        self.saver.flush(10.0)
+        copy = storage.duplicate_entry(entry)
+        if copy is None:
+            self._warn("Nie udało się zduplikować zdjęcia.")
+            return
+        self._refresh_popup()
+        self.panel.set_state("saved", f"Kopia: {copy.display_name}")
+
+    def delete_entry(self, entry: storage.RecentEntry) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Usunąć zdjęcie?",
+            f"Usunąć „{entry.display_name}” wraz z notatkami?\n\n"
+            f"Plik roboczy: {entry.work.name}\n"
+            "Oryginalne zdjęcie nie jest ruszane.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        doc = self.canvas.document
+        if doc is not None and doc.key == entry.key:
+            self.canvas.set_document(None)     # stop touching files that are about to vanish
+            self.panel.set_notice("")
+            self.panel.set_relink(None)
+            self.panel.set_state("idle")
+        self.saver.flush(5.0)
+        storage.delete_entry(entry)
+        self._refresh_popup()
+        self._refresh_bubble()
+
+    def reveal_entry(self, entry: storage.RecentEntry) -> None:
+        folder = entry.folder if entry.source and entry.source.exists() else config.WORKSPACE_DIR
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def relink_base(self) -> None:
+        """Point a baked project at a clean original so the notes become objects again"""
+        doc = self.canvas.document
+        if doc is None:
+            return
+        start = self.settings.get("last_dir") or str(Path.home() / "Desktop")
+        pattern = " ".join(f"*{s}" for s in sorted(config.IMAGE_SUFFIXES))
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Wskaż oryginalne zdjęcie (bez notatek)", start,
+            f"Zdjęcia ({pattern});;Wszystkie pliki (*)",
+        )
+        if not path:
+            return
+        source = Path(path)
+        if not source.exists():
+            return
+        target = storage.base_path(doc.key, source.suffix)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+        except OSError as exc:
+            self._warn(f"Nie udało się zapisać kopii oryginału:\n{exc}")
+            return
+        self._reload_document(source)
+
+    def _reload_document(self, base_source: Path) -> None:
+        doc = self.canvas.document
+        if doc is None:
+            return
+        self._save_now(force=True)
+        self.saver.flush(20.0)
+        self.settings["last_dir"] = str(base_source.parent)
+        config.save_settings(self.settings)
+        self.canvas.set_message("Wczytuję oryginał…")
+        self._loader = ImageLoader(doc.work, self)
+        self._loader.loaded.connect(self._on_loaded)
+        self._loader.failed.connect(self._on_load_failed)
+        self._loader.start()
+
+    # --- updates ---------------------------------------------------------
+    def _after_start(self) -> None:
+        failed = updater.failed_version()
+        if failed:
+            updater.clear_failed()
+            QMessageBox.information(
+                self, config.APP_NAME,
+                f"Aktualizacja do wersji {failed} nie wystartowała, więc wróciłem do "
+                f"wersji {config.VERSION}. Spróbuj ponownie później.",
+            )
+        last = float(self.settings.get("update_checked_at") or 0)
+        if time.time() - last >= UPDATE_CHECK_INTERVAL_S:
+            self.check_updates(manual=False)
+
+    def check_updates(self, manual: bool = False) -> None:
+        if self._check_thread is not None and self._check_thread.isRunning():
+            return
+        self._check_thread = update_ui.CheckThread(self)
+        self._check_thread.found.connect(lambda release, m=manual: self._on_update_found(release, m))
+        self._check_thread.none.connect(lambda reason, m=manual: self._on_update_none(reason, m))
+        self._check_thread.start()
+
+    def _on_update_found(self, release: dict, manual: bool) -> None:
+        self.settings["update_checked_at"] = time.time()
+        config.save_settings(self.settings)
+        self.panel.set_update(release["version"])
+        if not manual and self.settings.get("update_skipped") == release["version"]:
+            return
+        choice = update_ui.offer_update(self, release)
+        if choice == "install":
+            self._install_update(release)
+        elif choice == "skip":
+            self.settings["update_skipped"] = release["version"]
+            config.save_settings(self.settings)
+
+    def _on_update_none(self, reason: str, manual: bool) -> None:
+        # A failed check must not count as "checked", or a dropped connection would
+        # silence the updater for the next 12 hours
+        if not reason:
+            self.settings["update_checked_at"] = time.time()
+            config.save_settings(self.settings)
+        if not manual:
+            return
+        if reason:
+            self._warn(f"Nie udało się sprawdzić aktualizacji.\n\n{reason}")
+        else:
+            QMessageBox.information(
+                self, config.APP_NAME,
+                f"Masz najnowszą wersję ({config.VERSION}).",
+            )
+
+    def _install_update(self, release: dict) -> None:
+        self._pending_release = release
+        if not updater.can_self_update():
+            update_ui.installed_message(self, release)
+            return
+        self._download_thread = update_ui.download_with_progress(
+            self, release, self._on_update_downloaded, self._on_update_failed
+        )
+
+    def _on_update_downloaded(self, path: str) -> None:
+        release = self._pending_release or {}
+        try:
+            updater.launch_self_update(Path(path), str(release.get("version") or ""))
+        except Exception as exc:
+            self._warn(f"Nie udało się podmienić pliku programu.\n\n{exc}")
+            update_ui.open_release_page(release)
+            return
+        self._save_now(force=True)
+        if self.saver.has_pending():
+            self.saver.flush(20.0)
+        self.close()
+
+    def _on_update_failed(self, message: str) -> None:
+        self._warn(f"Nie udało się pobrać aktualizacji.\n\n{message}")
 
     # --- overlays --------------------------------------------------------
     def _reposition_overlays(self) -> None:
@@ -222,15 +478,7 @@ class MainWindow(QMainWindow):
         doc = self.canvas.document
         entry = None
         if doc is not None:
-            entry = storage.RecentEntry(
-                key=doc.key,
-                source=doc.source,
-                work=doc.work,
-                sidecar=doc.sidecar,
-                thumb=doc.thumb,
-                saved_at="",
-                mtime=0.0,
-            )
+            entry = storage.entry_for_key(doc.key) or doc.entry
         else:
             entry = storage.last_entry()
         pixmap = storage.thumb_pixmap(entry, reffresh=reffresh) if entry is not None else None
@@ -246,14 +494,14 @@ class MainWindow(QMainWindow):
     def _update_title(self) -> None:
         doc = self.canvas.document
         if doc is None:
-            self.setWindowTitle(f"{config.APP_NAME} \u2014 bez zdj\u0119cia \u2022 {config.AUTHOR_CREDIT}")
+            self.setWindowTitle(f"{config.APP_NAME} — bez zdjęcia • {config.AUTHOR_CREDIT}")
             return
         zoom = self.canvas.scale * 100.0
         zoom_text = f"{zoom:.0f}%" if zoom >= 10 else f"{zoom:.1f}%"
-        dirty = " \u2022" if doc.dirty else ""
+        dirty = " •" if doc.dirty else ""
         self.setWindowTitle(
-            f"{config.APP_NAME} \u2014 {doc.source.name} \u2022 {doc.width}\u00d7{doc.height} \u2022 "
-            f"{zoom_text} \u2022 notatki: {len(doc.annotations)}{dirty} \u2022 {config.AUTHOR_CREDIT}"
+            f"{config.APP_NAME} — {doc.title} • {doc.width}×{doc.height} • "
+            f"{zoom_text} • notatki: {len(doc.annotations)}{dirty} • {config.AUTHOR_CREDIT}"
         )
 
     # --- drag & drop, closing --------------------------------------------
@@ -292,6 +540,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: D102
         self.popup.hide()
+        self._remember_session()
         self._save_now()
         if self.saver.has_pending():
             self.setCursor(Qt.CursorShape.WaitCursor)

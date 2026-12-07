@@ -21,10 +21,13 @@ python tests/visual_check.py                                  # real window, rea
 ```
 
 `selftest.py` covers the annotation model, hit testing, panning and zooming,
-autosave and the save queue. The `offscreen` backend has no font database on
-Windows, so text renders as empty boxes there. For anything that depends on how
-text looks, use `tests/visual_check.py`, which opens a real window and writes
-screenshots to `tests/artifacts/`.
+autosave and the save queue, project management (rename, clone, delete, the clean
+`base` copy that keeps notes editable after the original is gone, the eraser) and
+the updater (release parsing, version comparison, verified download). The
+`offscreen` backend has no font database on Windows, so text renders as empty
+boxes there. For anything that depends on how text looks, use
+`tests/visual_check.py`, which opens a real window and writes screenshots to
+`tests/artifacts/`.
 
 Neither suite touches the real `workspace/`; both redirect the `config` paths
 into a temporary directory.
@@ -36,8 +39,25 @@ python tools/build_exe.py            # single file + portable ZIP
 python tools/build_exe.py --onedir   # folder with the exe, faster start
 ```
 
+PyInstaller is a build-time dependency, not a runtime one: install it into the same
+interpreter first (`uv pip install --python .venv/Scripts/python.exe pyinstaller`).
+The generated entry point must not add the project directory to `sys.path`; an exe
+that imports the sources from disk breaks as soon as the code changes, with a
+`ModuleNotFoundError` from a module the archive never collected.
+
 That produces `dist/ImageNotes.exe` and a ZIP to hand to someone who has no
 Python.
+
+## Releasing
+
+```bash
+python tools/publish_release.py        # build, upload exe + ZIP + .sha256 files
+```
+
+The tag defaults to `v<version>` from `imagenotes/config.py`, so bump `VERSION`
+there (and in `imagenotes/__init__.py`) before publishing. The updater reads the
+`ImageNotes.exe.sha256` asset next to the build; without it the swap still happens
+but the checksum step is skipped.
 
 ## Style
 

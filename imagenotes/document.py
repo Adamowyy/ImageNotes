@@ -1,4 +1,4 @@
-"""Document (image + annotations), mipmap pyramid, background loader and autosave."""
+"""Document, mipmap pyramid, background loader and autosave"""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import math
 import os
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -16,12 +16,24 @@ from PySide6.QtGui import QColor, QImage, QImageReader, QImageWriter, QPainter
 from . import config, storage
 from .annotations import Annotation, render_annotations
 
-# Without this Qt refuses images over 256 MB (see config).
+# Without this Qt refuses images over 256 MB (see config)
 QImageReader.setAllocationLimit(config.QIMAGE_ALLOC_LIMIT_MB)
 
 
+def _read_image(path: Path) -> QImage:
+    """Reads an image as ARGB32 or raises"""
+    reader = QImageReader(str(path))
+    reader.setAutoTransform(True)
+    img = reader.read()
+    if img.isNull():
+        raise RuntimeError(f"Nie mogę odczytać obrazu ({reader.errorString()})")
+    if img.format() != QImage.Format.Format_ARGB32:
+        img = img.convertToFormat(QImage.Format.Format_ARGB32)
+    return img
+
+
 def _write_image(buffer: QImage, path: Path) -> bool:
-    """Write the image and stamp the author into its metadata."""
+    """Writes the image and stamps the author into its metadata"""
     writer = QImageWriter(str(path), config.SAVE_FORMAT.encode("ascii"))
     writer.setQuality(config.SAVE_QUALITY)
     for key, value in config.IMAGE_METADATA.items():
@@ -32,20 +44,28 @@ def _write_image(buffer: QImage, path: Path) -> bool:
 
 
 class Document:
-    """Open image: the base level, the mipmap pyramid and the annotation list."""
+    """Open image: the clean base level, the mipmap pyramid and the annotation list"""
 
-    def __init__(self, source: Path, base: QImage, annotations: Optional[List[Annotation]] = None):
-        self.source = Path(source)
-        self.key = storage.slug_for(self.source)
-        self.work = storage.work_path(self.source)
-        self.sidecar = storage.sidecar_path(self.source)
-        self.thumb = storage.thumb_path(self.source)
+    def __init__(self, source: Path, base: QImage, annotations: Optional[List[Annotation]] = None,
+                 entry: Optional[storage.RecentEntry] = None, flat: bool = False):
+        entry = entry or storage.entry_for_file(Path(source))
+        self.entry = entry
+        self.source = Path(entry.source) if entry.source else Path(source)
+        self.key = entry.key
+        self.work = entry.work
+        self.sidecar = entry.sidecar
+        self.thumb = entry.thumb
         self.base = base
         self.annotations: List[Annotation] = annotations or []
         self.levels: List[QImage] = [base]
+        self.flat = flat              # base carries burned-in notes, no clean copy
         self.dirty = False
         self.saved_at: float = 0.0
         self.loaded_at: float = time.time()
+
+    @property
+    def title(self) -> str:
+        return self.entry.display_name
 
     # --- image geometry --------------------------------------------------
     @property
@@ -57,7 +77,7 @@ class Document:
         return self.base.height()
 
     def build_pyramid(self, min_px: int = config.PYRAMID_MIN_PX) -> None:
-        """Halve the image until the longest side drops below min_px."""
+        """Halve the image until the longest side drops below min_px"""
         level = self.base
         while max(level.width(), level.height()) > min_px and level.width() > 2 and level.height() > 2:
             level = level.scaled(
@@ -68,7 +88,7 @@ class Document:
             self.levels.append(level)
 
     def pick_level(self, scale: float) -> Tuple[QImage, int]:
-        """Pyramid level to draw from, plus its multiplier (2**level)."""
+        """Pyramid level to draw from, plus its multiplier (2**level)"""
         level = 0
         if scale < 0.5 and scale > 0:
             level = int(math.ceil(math.log2(0.5 / scale)))
@@ -82,7 +102,7 @@ class Document:
 # --- background loading ---------------------------------------------------
 
 class ImageLoader(QThread):
-    """Decodes the image and builds the pyramid off the UI thread (10k+ files take seconds)."""
+    """Decodes the image and builds the pyramid off the UI thread (10k+ files take seconds)"""
 
     loaded = Signal(object)   # Document
     failed = Signal(str)
@@ -95,15 +115,20 @@ class ImageLoader(QThread):
         try:
             if not self.source.exists():
                 raise FileNotFoundError(f"Nie ma pliku: {self.source}")
-            reader = QImageReader(str(self.source))
-            reader.setAutoTransform(True)
-            img = reader.read()
-            if img.isNull():
-                raise RuntimeError(f"Nie mogę odczytać obrazu ({reader.errorString()})")
-            if img.format() != QImage.Format.Format_ARGB32:
-                img = img.convertToFormat(QImage.Format.Format_ARGB32)
-            annotations = [Annotation.from_dict(d) for d in storage.read_annotations(storage.sidecar_path(self.source))]
-            doc = Document(self.source, img, annotations)
+            entry = storage.entry_for_file(self.source)
+            # Prefer the clean copy: with it the notes stay real objects even
+            # when the original image was deleted long ago
+            base_file = storage.find_base(entry.key)
+            flat = False
+            if base_file is not None:
+                img = _read_image(base_file)
+            elif entry.source is not None and entry.source.exists():
+                img = _read_image(entry.source)
+            else:
+                img = _read_image(self.source)
+                flat = True            # notes are pixels here, not objects
+            annotations = [Annotation.from_dict(d) for d in storage.read_annotations(entry.sidecar)]
+            doc = Document(entry.source or self.source, img, annotations, entry=entry, flat=flat)
             doc.build_pyramid()
             # Thumbnail right away, so the image shows up under "recent" even without edits
             storage.write_thumbnail(img, doc.thumb)
@@ -123,10 +148,13 @@ class SaveJob:
     sidecar: Path
     thumb: Path
     source: str
+    base_file: Optional[Path] = None    # where the clean copy lives (or should live)
+    flat: bool = False                  # the base already has notes burned in
+    title: str = ""
 
 
 class Saver(QObject):
-    """Writer thread: bakes the annotations into the image and rewrites the working file."""
+    """Writer thread: bakes annotations into the image, coalescing queued saves"""
 
     saved = Signal(str, bool, str)   # key, ok, message
 
@@ -151,7 +179,7 @@ class Saver(QObject):
             return bool(self._jobs) or self._busy
 
     def flush(self, timeout: float = 20.0) -> bool:
-        """Wait until the save queue is empty (used on close and when switching image)."""
+        """Wait until the save queue is empty (used on close and when switching image)"""
         deadline = time.monotonic() + timeout
         with self._cond:
             while (self._jobs or self._busy) and time.monotonic() < deadline:
@@ -210,10 +238,27 @@ class Saver(QObject):
             os.replace(tmp, job.work)          # atomic swap, no half-written files
 
             storage.write_thumbnail(buffer, job.thumb)
-            storage.write_sidecar(job.sidecar, Path(job.source), job.annotations, job.key)
+            storage.write_sidecar(job.sidecar, Path(job.source) if job.source else None,
+                                  job.annotations, job.key, title=job.title, baked=job.flat)
+            # One-time clean copy: from now on the notes stay editable even after
+            # the user deletes the original image
+            self._keep_base(job)
             self.saved.emit(job.key, True, str(job.work))
         except Exception as exc:
             self.saved.emit(job.key, False, str(exc))
+
+    @staticmethod
+    def _keep_base(job: SaveJob) -> None:
+        if job.flat or job.base_file is None or job.base_file.exists():
+            return
+        if storage.find_base(job.key) is not None:
+            return
+        try:
+            job.base_file.parent.mkdir(parents=True, exist_ok=True)
+            if not _write_image(job.base, job.base_file):
+                return
+        except Exception:
+            pass      # a missing base only means the notes stay baked in
 
 
 def make_job(doc: Document) -> SaveJob:
@@ -224,5 +269,8 @@ def make_job(doc: Document) -> SaveJob:
         work=doc.work,
         sidecar=doc.sidecar,
         thumb=doc.thumb,
-        source=str(doc.source),
+        source=str(doc.source) if doc.source else "",
+        base_file=doc.entry.base,
+        flat=doc.flat,
+        title=doc.entry.title,
     )

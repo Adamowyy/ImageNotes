@@ -1,4 +1,4 @@
-"""Canvas: displays huge images, pans with the right button and hosts the annotations."""
+"""Canvas: pans with the right button, zooms under the cursor, hosts the annotations"""
 
 from __future__ import annotations
 
@@ -37,16 +37,18 @@ TOOL_ARROW = "arrow"
 TOOL_CROSS = "cross"
 TOOL_CHECK = "check"
 TOOL_STROKE = "stroke"
-TOOLS = (TOOL_SELECT, TOOL_TEXT, TOOL_ARROW, TOOL_CROSS, TOOL_CHECK, TOOL_STROKE)
+TOOL_ERASE = "erase"
+TOOLS = (TOOL_SELECT, TOOL_TEXT, TOOL_ARROW, TOOL_CROSS, TOOL_CHECK, TOOL_STROKE, TOOL_ERASE)
 
 DRAW_TOOLS = (TOOL_ARROW, TOOL_CROSS, TOOL_CHECK)
 
 MAX_ZOOM = 64.0
 UNDO_DEPTH = 120
+ERASER_RADIUS_PX = 16.0        # on screen; converted to image px for hit tests
 
 
 class _TextEditor(QLineEdit):
-    """Single-line annotation editor (Esc cancels, Enter/focus loss commits)."""
+    """Single-line annotation editor (Esc cancels, Enter/focus loss commits)"""
 
     escapePressed = Signal()
 
@@ -58,7 +60,7 @@ class _TextEditor(QLineEdit):
 
 
 class CanvasWidget(QWidget):
-    """Image view with annotations."""
+    """Image view with annotations"""
 
     edited = Signal()             # anything changed -> autosave
     selectionChanged = Signal()
@@ -88,6 +90,8 @@ class CanvasWidget(QWidget):
         self._drag = None
         self._gesture = False
         self._gesture_undo_done = False
+        self._hover: Optional[QPointF] = None
+        self._erase_pushed = False
         self._undo: List[List[dict]] = []
         self._redo: List[List[dict]] = []
         self._message = "Przeciągnij zdjęcie tutaj lub wybierz z listy w lewym górnym rogu"
@@ -189,6 +193,30 @@ class CanvasWidget(QWidget):
         self.zoomChanged.emit(self._scale)
         self.update()
 
+    # --- session view (what to show next launch) --------------------------
+    def view_state(self) -> dict:
+        """Zoom and the image point under the middle of the window"""
+        centre = self.to_image(QPointF(self.width() / 2.0, self.height() / 2.0))
+        return {"scale": self._scale, "x": centre.x(), "y": centre.y()}
+
+    def set_view(self, scale: float, x: float, y: float) -> None:
+        """Restore a saved view; the same image point stays in the middle"""
+        if self._doc is None:
+            return
+        try:
+            scale = float(scale)
+            x, y = float(x), float(y)
+        except (TypeError, ValueError):
+            return
+        if scale <= 0:
+            return
+        self._scale = max(1e-4, min(MAX_ZOOM, scale))
+        self._origin = QPointF(
+            self.width() / 2.0 - x * self._scale,
+            self.height() / 2.0 - y * self._scale,
+        )
+        self._emit_zoom()
+
     # --- size / mouse / keyboard events ----------------------------------
     def resizeEvent(self, event) -> None:  # noqa: D102
         super().resizeEvent(event)
@@ -202,6 +230,7 @@ class CanvasWidget(QWidget):
         delta = event.angleDelta().y() or event.angleDelta().x()
         if not delta:
             return
+        self._hover = event.position()      # the brush ring must not lag behind a zoom
         factor = math.pow(1.0016, delta)
         self.zoom_by(factor, event.position())
         event.accept()
@@ -209,6 +238,10 @@ class CanvasWidget(QWidget):
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: D102
         pos = event.position()
         if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+            if self._drag is not None and self._drag.get("mode") == "erase" and self._erase_pushed:
+                # Panning interrupts an eraser stroke: keep what was already wiped
+                self._drag = None
+                self._finish_change()
             self._drag = {"mode": "pan", "pos": pos, "origin": QPointF(self._origin)}
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
@@ -221,6 +254,14 @@ class CanvasWidget(QWidget):
 
         img_pt = self.to_image(pos)
         alt = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+
+        if self._tool == TOOL_ERASE:
+            self._hover = pos
+            self._erase_pushed = False
+            self._drag = {"mode": "erase", "last": img_pt}
+            self._erase_at(img_pt)
+            self.update()
+            return
 
         if self._tool == TOOL_SELECT or alt:
             hit = pick_annotation(self._doc.annotations, img_pt, self._pick_tolerance())
@@ -264,11 +305,16 @@ class CanvasWidget(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: D102
         pos = event.position()
+        # The eraser ring has to follow the cursor during a drag as well, otherwise
+        # the brush looks frozen the moment the left button goes down
+        self._hover = pos
         if self._drag is None:
             if self._doc is not None and self._tool == TOOL_SELECT:
                 img_pt = self.to_image(pos)
                 hit = pick_annotation(self._doc.annotations, img_pt, self._pick_tolerance())
                 self.setCursor(Qt.CursorShape.SizeAllCursor if hit else Qt.CursorShape.ArrowCursor)
+            elif self._tool == TOOL_ERASE:
+                self.update()      # the brush ring follows the cursor
             return
         mode = self._drag.get("mode")
         if mode == "pan":
@@ -293,6 +339,18 @@ class CanvasWidget(QWidget):
             else:
                 anno.p2 = img_pt
             self.update()
+        elif mode == "erase":
+            img_pt = self.to_image(pos)
+            last: QPointF = self._drag["last"]
+            step = max(0.5, self._erase_radius() * 0.5)
+            distance = math.hypot(img_pt.x() - last.x(), img_pt.y() - last.y())
+            steps = max(1, int(distance / step))
+            for index in range(1, steps + 1):
+                t = index / steps
+                self._erase_at(QPointF(last.x() + (img_pt.x() - last.x()) * t,
+                                       last.y() + (img_pt.y() - last.y()) * t))
+            self._drag["last"] = img_pt
+            self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: D102
         if self._drag is None:
@@ -301,6 +359,13 @@ class CanvasWidget(QWidget):
         if mode == "pan":
             self._drag = None
             self.setCursor(self._cursor_for_tool())
+            return
+        if mode == "erase":
+            self._drag = None
+            if self._erase_pushed:
+                self._finish_change()
+            else:
+                self.update()
             return
         if mode == "shape":
             anno: Annotation = self._drag["anno"]
@@ -332,6 +397,7 @@ class CanvasWidget(QWidget):
                 Qt.Key.Key_X: TOOL_CROSS,
                 Qt.Key.Key_C: TOOL_CHECK,
                 Qt.Key.Key_B: TOOL_STROKE,
+                Qt.Key.Key_E: TOOL_ERASE,
             }
             if key in tool_keys and self._editing is None:
                 tool = tool_keys[key]
@@ -380,7 +446,32 @@ class CanvasWidget(QWidget):
         return self._tool
 
     def _cursor_for_tool(self):
+        if self._tool == TOOL_ERASE:
+            return Qt.CursorShape.BlankCursor      # the brush ring replaces it
         return Qt.CursorShape.ArrowCursor if self._tool == TOOL_SELECT else Qt.CursorShape.CrossCursor
+
+    def _erase_radius(self) -> float:
+        """Eraser radius in image pixels: constant on screen, zoom-independent"""
+        return max(2.0, ERASER_RADIUS_PX / max(self._scale, 1e-6))
+
+    def _erase_at(self, pt: QPointF) -> bool:
+        """Remove every annotation the eraser touches at `pt`; True if anything went"""
+        if self._doc is None:
+            return False
+        tolerance = self._erase_radius()
+        victims = [a for a in self._doc.annotations if a.hits(pt, tolerance)]
+        if not victims:
+            return False
+        if not self._erase_pushed:
+            self.push_undo()
+            self._erase_pushed = True
+        for anno in victims:
+            if anno in self._doc.annotations:
+                self._doc.annotations.remove(anno)
+        if self._sel in victims:
+            self._sel = None
+        self.selectionChanged.emit()
+        return True
 
     def _pick_tolerance(self) -> float:
         return max(6.0, 12.0 / max(self._scale, 1e-6))
@@ -419,7 +510,7 @@ class CanvasWidget(QWidget):
         self._finish_change(keep_selection=True)
 
     def begin_gesture(self) -> None:
-        """Start of a continuous change (slider drag): one undo step per gesture."""
+        """Start of a continuous change (slider drag): one undo step per gesture"""
         self._gesture = True
         self._gesture_undo_done = False
 
@@ -585,8 +676,36 @@ class CanvasWidget(QWidget):
             anno.paint(painter, selected=anno is self._sel)
         painter.restore()
 
+        if self._tool == TOOL_ERASE and self._hover is not None:
+            self._paint_brush(painter)
+
         if self._message:
             self._paint_message(painter)
+
+    def _paint_brush(self, painter: QPainter) -> None:
+        """Hollow ring under the cursor: the eraser has no pointer of its own"""
+        if self._hover is None:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        radius = ERASER_RADIUS_PX
+        ring = QRectF(self._hover.x() - radius, self._hover.y() - radius, radius * 2, radius * 2)
+        painter.setBrush(QColor(255, 255, 255, 16))
+        painter.setPen(QPen(QColor(10, 11, 14, 235), 4.0))
+        painter.drawEllipse(ring)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 245), 2.0))
+        painter.drawEllipse(ring)
+        # A dot marks the exact hotspot: the system pointer is hidden in this mode
+        painter.setBrush(QColor(10, 11, 14, 235))
+        painter.setPen(QPen(QColor(255, 255, 255, 240), 1.0))
+        painter.drawEllipse(self._hover, 2.0, 2.0)
+        painter.restore()
+
+    def leaveEvent(self, event) -> None:  # noqa: D102
+        self._hover = None
+        self.update()
+        super().leaveEvent(event)
 
     def _paint_message(self, painter: QPainter) -> None:
         if not self._message:
