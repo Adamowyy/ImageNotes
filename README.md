@@ -59,18 +59,22 @@ Requirements: 64-bit Windows. **The interface is in Polish.**
 
 Your original image is only ever read. Everything else goes into `workspace/`:
 
-- `<name>-<hash>.png`: the image with the annotations baked in. Rewritten about
-  two seconds after the last edit, so there is one working copy instead of a pile
-  of files.
+- `<name>-<hash>.<ext>`: a **clean** copy of the image. The notes are never burned
+  into it, so they stay movable objects for ever, even after you delete the
+  original — which is the usual workflow here. Rewritten about two seconds after
+  the last edit, so there is one working copy instead of a pile of files.
 - `<name>-<hash>.json`: the annotation list next to it. That is what makes the
-  notes editable objects again when you reopen the image, instead of pixels you
-  can no longer move.
+  notes editable objects when you reopen the image, instead of pixels you can no
+  longer move.
 - `.thumbs/`: thumbnails for the recent-images bubble.
-- `.base/<name>-<hash>.png`: a copy of the image **without** any annotations, written
-  once after the first save. That is what keeps your notes editable as objects after
-  you delete the original file, which is the usual workflow here. A project opened
-  without this copy (older versions never made one) shows "notatki wypalone" and
-  offers *Wskaż oryginał…* to link the clean image again.
+
+Need a picture with the notes drawn on it (to send someone, for example)? Use
+**Zapisz kopię z notatkami** (`Ctrl+E`, the download button in the panel): it
+writes a separate file and leaves the working copy clean.
+
+Projects saved by older versions do have the notes burned into the image. They
+open read-only for those old notes (the title says `(+N wypalone)`) and offer
+*Wskaż oryginał…* to link a clean image again; new notes work normally.
 
 Running from source, `workspace/` and `settings.json` sit in the project
 directory. The packaged exe keeps them next to itself (portable) and falls back to
@@ -151,12 +155,13 @@ Program do notowania na zdjęciach i mapach o bardzo dużej rozdzielczości:
 tekst, strzałki, krzyżyki, checkmarki i rysowanie odręczne. Prawy przycisk myszy
 przesuwa po zdjęciu, kółko przybliża pod kursorem, a notatki zapisują się same.
 
-Oryginalne zdjęcie jest **tylko czytane**. Wypalony obraz z notatkami leży
-w `workspace/` i jest nadpisywany po każdej edycji, a obok niego plik `.json`
-z listą notatek, dzięki temu po ponownym otwarciu zdjęcia edytujesz notatki,
-a nie rysunek. Osobna kopia bez notatek ląduje w `workspace/.base/` — dlatego
-notatki da się dalej przesuwać i **gumować** (klawisz `E`) nawet po usunięciu
-oryginalnego pliku. Lista ostatnich zdjęć (kółko w lewym górnym rogu) ma przy
+Oryginalne zdjęcie jest **tylko czytane**. W `workspace/` leży **czysta** kopia
+zdjęcia — notatki nigdy nie są w nią wypalane, więc zostają przesuwalnymi obiektami
+także po usunięciu oryginału. Obok jest plik `.json` z listą notatek, dlatego po
+ponownym otwarciu zdjęcia edytujesz notatki, a nie rysunek. Możesz je dalej
+przesuwać i **gumować** (klawisz `E`). Potrzebujesz pliku z narysowanymi
+notatkami? **Zapisz kopię z notatkami** (`Ctrl+E`) zapisze osobny obraz i nie
+ruszy kopii roboczej. Lista ostatnich zdjęć (kółko w lewym górnym rogu) ma przy
 każdym wpisie menu `⋯`: zmiana nazwy, duplikat, pokazanie folderu i usunięcie.
 Program sam sprawdza wydania na GitHubie i podmienia się jednym kliknięciem.
 Szczegóły i skróty klawiszowe wyżej, w części angielskiej.

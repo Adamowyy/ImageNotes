@@ -56,7 +56,12 @@ class Document:
         self.sidecar = entry.sidecar
         self.thumb = entry.thumb
         self.base = base
-        self.annotations: List[Annotation] = annotations or []
+        self.annotations: List[Annotation] = list(annotations or [])
+        # Older working copies have the notes burned into pixels: keep them in the file
+        # so nothing is lost, but out of the canvas so they are not drawn twice
+        self.legacy: List[Annotation] = []
+        if flat:
+            self.legacy, self.annotations = self.annotations, []
         self.levels: List[QImage] = [base]
         self.flat = flat              # base carries burned-in notes, no clean copy
         self.dirty = False
@@ -96,7 +101,12 @@ class Document:
         return self.levels[level], (1 << level)
 
     def snapshot(self) -> List[dict]:
-        return [a.to_dict() for a in self.annotations]
+        return [a.to_dict() for a in self.legacy + self.annotations]
+
+    def export_snapshot(self) -> List[dict]:
+        """Notes to burn into an exported copy; a flat image already carries the legacy ones"""
+        source = self.annotations if self.flat else self.legacy + self.annotations
+        return [a.to_dict() for a in source]
 
 
 # --- background loading ---------------------------------------------------
@@ -121,12 +131,13 @@ class ImageLoader(QThread):
             base_file = storage.find_base(entry.key)
             flat = False
             if base_file is not None:
-                img = _read_image(base_file)
+                img = _read_image(base_file)          # clean copy from an older version
             elif entry.source is not None and entry.source.exists():
                 img = _read_image(entry.source)
             else:
                 img = _read_image(self.source)
-                flat = True            # notes are pixels here, not objects
+                # Working copies written before 1.1.2 had the notes burned in
+                flat = storage.read_baked(entry.sidecar) is not False
             annotations = [Annotation.from_dict(d) for d in storage.read_annotations(entry.sidecar)]
             doc = Document(entry.source or self.source, img, annotations, entry=entry, flat=flat)
             doc.build_pyramid()
@@ -142,14 +153,12 @@ class ImageLoader(QThread):
 @dataclass
 class SaveJob:
     key: str
-    base: QImage
+    base: QImage          # always the clean image; notes live only in the sidecar
     annotations: List[dict]
     work: Path
     sidecar: Path
     thumb: Path
     source: str
-    base_file: Optional[Path] = None    # where the clean copy lives (or should live)
-    flat: bool = False                  # the base already has notes burned in
     title: str = ""
 
 
@@ -165,13 +174,8 @@ class Saver(QObject):
         self._busy = False
         self._closing = False
         self._buffer: Optional[QImage] = None
-        self._base_jobs: List[SaveJob] = []
         self._thread = threading.Thread(target=self._loop, name="imagenotes-saver", daemon=True)
         self._thread.start()
-        # The clean copy is written in its own thread: closing the app waits for the
-        # visible image, not for a second full-size encode
-        self._base_thread = threading.Thread(target=self._base_loop, name="imagenotes-base", daemon=True)
-        self._base_thread.start()
 
     # --- API -------------------------------------------------------------
     def submit(self, job: SaveJob) -> None:
@@ -217,25 +221,15 @@ class Saver(QObject):
                     self._busy = False
                     self._cond.notify_all()
 
-    def _base_loop(self) -> None:
-        while True:
-            with self._cond:
-                while not self._base_jobs and not self._closing:
-                    self._cond.wait(0.2)
-                if self._closing and not self._base_jobs:
-                    return
-                job = self._base_jobs.pop(0)
-            try:
-                self._keep_base(job)
-            except Exception:
-                pass
-
     def _process(self, job: SaveJob) -> None:
         try:
+            # The working copy is the clean image: notes never become pixels here, so
+            # they stay movable objects after a restart and nothing is drawn twice
             buffer = self._buffer
             if buffer is None or buffer.size() != job.base.size():
                 buffer = QImage(job.base.size(), QImage.Format.Format_ARGB32)
                 self._buffer = buffer
+            buffer.fill(Qt.GlobalColor.transparent)
             painter = QPainter(buffer)
             if config.SAVE_FORMAT.upper() == "JPEG" and job.base.hasAlphaChannel():
                 # JPEG has no alpha channel, so composite transparency onto white
@@ -245,8 +239,6 @@ class Saver(QObject):
             else:
                 painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
                 painter.drawImage(0, 0, job.base)
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-            render_annotations(painter, [Annotation.from_dict(d) for d in job.annotations])
             painter.end()
 
             job.work.parent.mkdir(parents=True, exist_ok=True)
@@ -255,38 +247,40 @@ class Saver(QObject):
                 raise RuntimeError("zapis obrazu nie powiódł się")
             os.replace(tmp, job.work)          # atomic swap, no half-written files
 
-            storage.write_thumbnail(buffer, job.thumb)
+            storage.write_thumbnail(job.base, job.thumb)
             storage.write_sidecar(job.sidecar, Path(job.source) if job.source else None,
-                                  job.annotations, job.key, title=job.title, baked=job.flat)
+                                  job.annotations, job.key, title=job.title, baked=False)
+            storage.drop_base(job.key)         # the clean copy is the working copy now
             self.saved.emit(job.key, True, str(job.work))
-            if storage.find_base(job.key) is None and not job.flat and job.base_file is not None:
-                # Queued, not written here: the clean copy is a second full encode
-                with self._cond:
-                    self._base_jobs.append(job)
-                    self._cond.notify_all()
         except Exception as exc:
             self.saved.emit(job.key, False, str(exc))
 
-    @staticmethod
-    def _keep_base(job: SaveJob) -> None:
-        if job.flat or job.base_file is None:
-            return
-        if storage.find_base(job.key) is not None:
-            return
-        tmp = job.base_file.with_name(job.base_file.name + ".part")
+class BakedExport(QThread):
+    """Writes a copy of the image with the notes burned in (export, not the working file)"""
+
+    done = Signal(str, bool, str)   # path, ok, message
+
+    def __init__(self, base: QImage, annotations: List[dict], path: Path, parent=None):
+        super().__init__(parent)
+        self.base = base
+        self.annotations = annotations
+        self.path = Path(path)
+
+    def run(self) -> None:  # noqa: D102 - QThread contract
         try:
-            job.base_file.parent.mkdir(parents=True, exist_ok=True)
-            if not _write_image(job.base, tmp):
-                return
-            os.replace(tmp, job.base_file)   # a half-written base must never be picked up
-        except Exception:
-            pass      # a missing base only means the notes stay baked in
-        finally:
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except OSError:
-                pass
+            buffer = QImage(self.base.size(), QImage.Format.Format_ARGB32)
+            buffer.fill(QColor(255, 255, 255) if self.base.hasAlphaChannel()
+                        and config.SAVE_FORMAT.upper() == "JPEG" else Qt.GlobalColor.transparent)
+            painter = QPainter(buffer)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            painter.drawImage(0, 0, self.base)
+            render_annotations(painter, [Annotation.from_dict(d) for d in self.annotations])
+            painter.end()
+            if not _write_image(buffer, self.path):
+                raise RuntimeError("nie udało się zapisać pliku")
+            self.done.emit(str(self.path), True, "")
+        except Exception as exc:
+            self.done.emit(str(self.path), False, str(exc))
 
 
 def make_job(doc: Document) -> SaveJob:
@@ -298,7 +292,5 @@ def make_job(doc: Document) -> SaveJob:
         sidecar=doc.sidecar,
         thumb=doc.thumb,
         source=str(doc.source) if doc.source else "",
-        base_file=doc.entry.base,
-        flat=doc.flat,
         title=doc.entry.title,
     )

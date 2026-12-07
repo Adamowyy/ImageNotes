@@ -50,6 +50,7 @@ class MainWindow(QMainWindow):
         self._download_thread = None
         self._pending_release: Optional[dict] = None
         self._pending_view: Optional[dict] = None
+        self._export_thread = None
         self._closing = False
         self._closed_done = False
         self._save_dialog: Optional[QProgressDialog] = None
@@ -91,6 +92,7 @@ class MainWindow(QMainWindow):
         self.panel.redoRequested.connect(self._redo)
         self.panel.deleteRequested.connect(self.canvas.delete_selection)
         self.panel.saveRequested.connect(lambda: self._save_now(force=True))
+        self.panel.exportRequested.connect(self.export_baked)
         self.panel.fitRequested.connect(self.canvas.fit)
         self.panel.updateRequested.connect(lambda: self.check_updates(manual=True))
         self.panel.pickRequested.connect(self.choose_file)
@@ -114,6 +116,7 @@ class MainWindow(QMainWindow):
 
         sc("Ctrl+O", self.choose_file)
         sc("Ctrl+S", lambda: self._save_now(force=True))
+        sc("Ctrl+E", self.export_baked)
         sc("Ctrl+Z", self._undo)
         sc("Ctrl+Shift+Z", self._redo)
         sc("Ctrl+Y", self._redo)
@@ -158,7 +161,6 @@ class MainWindow(QMainWindow):
             if ok:
                 doc.dirty = False
                 doc.saved_at = time.time()
-                doc.flat = doc.flat and not storage.find_base(doc.key)
             self.panel.set_state("saved" if ok else "error", message)
             if ok and doc.flat:
                 self._show_baked_notice(doc)
@@ -238,9 +240,10 @@ class MainWindow(QMainWindow):
             self._update_title()
 
     def _show_baked_notice(self, doc) -> None:
-        """The image carries burned-in notes: offer to link the clean original"""
+        """An old working copy has its notes baked into pixels; offer the original"""
         self.panel.set_notice(
-            "Notatki wypalone w obrazie \u2014 wska\u017c orygina\u0142, aby je edytowa\u0107.",
+            f"{len(doc.legacy)} starych notatek jest częścią obrazu. "
+            "Nowe rysujesz normalnie; żeby ruszać stare, wskaż oryginał."
         )
         self.panel.set_relink("Wskaż oryginał…")
 
@@ -380,6 +383,39 @@ class MainWindow(QMainWindow):
         self._loader.failed.connect(self._on_load_failed)
         self._loader.start()
 
+    # --- export ------------------------------------------------------------
+    def export_baked(self) -> None:
+        """Save a separate copy with the notes burned in; the working file stays clean"""
+        doc = self.canvas.document
+        if doc is None:
+            return
+        start = self.settings.get("last_dir") or str(Path.home() / "Desktop")
+        pattern = " ".join(f"*{s}" for s in sorted(config.IMAGE_SUFFIXES))
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Zapisz kopię z notatkami",
+            str(Path(start) / f"{doc.entry.stem}-z-notatkami{config.SAVE_SUFFIX}"),
+            f"Zdjęcia ({pattern});;Wszystkie pliki (*)",
+        )
+        if not path:
+            return
+        target = Path(path)
+        if target.suffix.lower() not in config.IMAGE_SUFFIXES:
+            target = target.with_suffix(config.SAVE_SUFFIX)
+        self.settings["last_dir"] = str(target.parent)
+        config.save_settings(self.settings)
+        self.panel.set_state("saving", "Zapisuję kopię z notatkami…")
+        self._export_thread = document.BakedExport(doc.base, doc.export_snapshot(), target, self)
+        self._export_thread.done.connect(self._on_exported)
+        self._export_thread.start()
+
+    def _on_exported(self, path: str, ok: bool, message: str) -> None:
+        self._export_thread = None
+        if ok:
+            self.panel.set_state("saved", f"Kopia: {Path(path).name}")
+        else:
+            self.panel.set_state("error", message)
+            self._warn(f"Nie udało się zapisać kopii:\n{message}")
+
     # --- updates ---------------------------------------------------------
     def _after_start(self) -> None:
         failed = updater.failed_version()
@@ -504,9 +540,12 @@ class MainWindow(QMainWindow):
         zoom = self.canvas.scale * 100.0
         zoom_text = f"{zoom:.0f}%" if zoom >= 10 else f"{zoom:.1f}%"
         dirty = " •" if doc.dirty else ""
+        notes = f"notatki: {len(doc.annotations)}"
+        if doc.legacy:
+            notes += f" (+{len(doc.legacy)} wypalone)"
         self.setWindowTitle(
             f"{config.APP_NAME} — {doc.title} • {doc.width}×{doc.height} • "
-            f"{zoom_text} • notatki: {len(doc.annotations)}{dirty} • {config.AUTHOR_CREDIT}"
+            f"{zoom_text} • {notes}{dirty} • {config.AUTHOR_CREDIT}"
         )
 
     # --- drag & drop, closing --------------------------------------------

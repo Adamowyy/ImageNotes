@@ -322,9 +322,9 @@ def test_autosave(app) -> None:
                     return True
         return False
 
-    baked = pixel_has(45, 30, 260, 90, lambda c: c.red() > 170 and c.green() < 110) and \
-        pixel_has(150, 230, 300, 280, lambda c: c.green() > 170 and c.red() < 120)
-    check("D4 annotations baked into the saved file", baked)
+    clean = not (pixel_has(45, 30, 260, 90, lambda c: c.red() > 170 and c.green() < 110) or
+                 pixel_has(150, 230, 300, 280, lambda c: c.green() > 170 and c.red() < 120))
+    check("D4 the saved file is clean, no notes burned in", clean)
 
     # the sidecar allows going back to editing objects
     raw = storage.read_annotations(doc.sidecar)
@@ -492,10 +492,13 @@ def test_projects(app) -> None:
     wait_for(lambda: bool(saved), 30, app)
     saver.shutdown(5)
 
-    # the clean copy is written by a separate thread now
-    wait_for(lambda: storage.find_base(doc.key) is not None, 30, app)
-    base = storage.find_base(doc.key)
-    check("G1 a clean copy of the image is kept for later edits", base is not None, str(base))
+    # the notes must not be burned into the working copy any more
+    work_img = QImage(str(doc.work)).convertToFormat(QImage.Format.Format_ARGB32)
+    src_img = QImage(str(src)).convertToFormat(QImage.Format.Format_ARGB32)
+    patch_same = work_img.copy(100, 100, 560, 220) == src_img.copy(100, 100, 560, 220)
+    check("G1 the working copy stays clean, notes are objects only",
+          patch_same and storage.find_base(doc.key) is None,
+          f"pixels identical: {patch_same}, base: {storage.find_base(doc.key)}")
 
     # the user deletes the original right after the first save, as usual
     src.unlink()
@@ -699,6 +702,74 @@ def test_session(app) -> None:
     panel.hide()
 
 
+# K. notes stay editable for ever: no baked pictures, no clones after a restart
+def test_notes_editable(app) -> None:
+    tmp = ARTIFACTS / "editable"
+    tmp.mkdir(parents=True, exist_ok=True)
+    src = make_sample_image(tmp / "map.png", 1200, 800)
+
+    saver = Saver()
+    done: list = []
+    saver.saved.connect(lambda key, ok, message: done.append(ok))
+    img = QImage(str(src)).convertToFormat(QImage.Format.Format_ARGB32)
+    doc = Document(src, img, [
+        Annotation(kind=KIND_TEXT, p1=QPointF(150, 200), text="stara", size=64, color="#ff2d2d"),
+    ])
+    saver.submit(make_job(doc))
+    wait_for(lambda: bool(done), 30, app)
+
+    src.unlink()          # the original goes away, as always
+
+    def reopen():
+        out: list = []
+        loader = ImageLoader(doc.work)
+        loader.loaded.connect(lambda d: out.append(d))
+        loader.failed.connect(lambda m: out.append(m))
+        loader.start()
+        wait_for(lambda: bool(out), 60, app)
+        return out[0] if out and isinstance(out[0], Document) else None
+
+    first = reopen()
+    check("K1 the notes are objects again after a restart",
+          first is not None and not first.flat and len(first.annotations) == 1,
+          f"{len(first.annotations) if first else 'load failed'} notes, flat={first.flat if first else '?'}")
+
+    # move the note, save, reopen: one note, no burnt duplicate in the pixels
+    canvas = CanvasWidget()
+    canvas.resize(800, 600)
+    canvas.show()
+    canvas.set_document(first)
+    first.annotations[0].p1 = QPointF(800, 500)
+    first.dirty = True
+    done.clear()
+    saver.submit(make_job(first))
+    wait_for(lambda: bool(done), 30, app)
+    saver.shutdown(10)
+
+    second = reopen()
+    moved = second.annotations[0].p1 if second and second.annotations else QPointF(-1, -1)
+    check("K2 moving a note leaves no clone behind",
+          second is not None and len(second.annotations) == 1 and moved == QPointF(800, 500),
+          f"{len(second.annotations) if second else '?'} notes at {moved.x():.0f},{moved.y():.0f}")
+    check("K3 the file on disk carries no notes", second is not None and second.legacy == [],
+          f"legacy={len(second.legacy) if second else '?'}")
+
+    # an old project (burned pixels, no clean image) must not draw its notes twice
+    sidecar = first.sidecar
+    storage.write_sidecar(sidecar, None, [Annotation(kind=KIND_TEXT, p1=QPointF(150, 200),
+                                                     text="stara", size=64).to_dict()],
+                          first.key, title="", baked=True)
+    loader = ImageLoader(doc.work)
+    loaded: list = []
+    loader.loaded.connect(lambda d: loaded.append(d))
+    loader.start()
+    wait_for(lambda: bool(loaded), 60, app)
+    third = loaded[0] if loaded and isinstance(loaded[0], Document) else None
+    check("K4 an old baked project keeps its notes off the canvas",
+          third is not None and third.flat and len(third.legacy) == 1 and not third.annotations,
+          f"flat={third.flat if third else '?'} legacy={len(third.legacy) if third else '?'}")
+
+
 # J. closing a window with unsaved edits must not freeze the UI
 def test_closing(app) -> None:
     tmp = ARTIFACTS / "closing"
@@ -745,6 +816,7 @@ def main() -> int:
     test_projects(app)
     test_updater()
     test_session(app)
+    test_notes_editable(app)
     test_closing(app)
     if big:
         test_big_image(app)

@@ -106,6 +106,7 @@ class ToolPanel(QWidget):
     redoRequested = Signal()
     deleteRequested = Signal()
     saveRequested = Signal()
+    exportRequested = Signal()
     fitRequested = Signal()
     updateRequested = Signal()
     pickRequested = Signal()
@@ -316,8 +317,9 @@ class ToolPanel(QWidget):
         self._redo_btn = self._action("redo", "Pon\u00f3w  (Ctrl+Shift+Z)", self.redoRequested)
         self._delete_btn = self._action("trash", "Usu\u0144 zaznaczone  (Del)", self.deleteRequested)
         self._save_btn = self._action("save", "Zapisz teraz  (Ctrl+S)", self.saveRequested)
+        export_btn = self._action("download", "Zapisz kopię z notatkami  (Ctrl+E)", self.exportRequested)
         fit_btn = self._action("fit", "Dopasuj do okna  (Ctrl+0)", self.fitRequested)
-        for btn in (self._undo_btn, self._redo_btn, self._delete_btn, self._save_btn, fit_btn):
+        for btn in (self._undo_btn, self._redo_btn, self._delete_btn, self._save_btn, export_btn, fit_btn):
             layout.addWidget(btn)
         self._delete_btn.setEnabled(False)
         return row

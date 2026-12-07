@@ -111,6 +111,22 @@ def read_annotations(sidecar: Path) -> List[dict]:
     return [d for d in items if isinstance(d, dict)]
 
 
+def read_baked(sidecar: Path) -> Optional[bool]:
+    """True when the working copy has the notes burned in; None for old sidecars"""
+    value = read_sidecar(sidecar).get("baked")
+    return value if isinstance(value, bool) else None
+
+
+def drop_base(key: str) -> None:
+    """Delete the separate clean copy: since 1.1.2 the working file is clean itself"""
+    try:
+        for path in config.BASE_DIR.glob(f"{key}.*"):
+            if path.suffix.lower() in config.IMAGE_SUFFIXES:
+                path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def write_sidecar(sidecar: Path, source: Optional[Path], annotations: List[dict], key: str,
                   title: str = "", baked: bool = False) -> None:
     """Write the sidecar; an existing title survives a save that does not pass one"""

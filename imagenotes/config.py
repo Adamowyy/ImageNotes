@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "ImageNotes"
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 
 # Where the self-updater looks for a newer build
 GITHUB_REPO = "Adamowyy/ImageNotes"
