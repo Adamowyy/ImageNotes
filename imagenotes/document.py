@@ -165,8 +165,13 @@ class Saver(QObject):
         self._busy = False
         self._closing = False
         self._buffer: Optional[QImage] = None
+        self._base_jobs: List[SaveJob] = []
         self._thread = threading.Thread(target=self._loop, name="imagenotes-saver", daemon=True)
         self._thread.start()
+        # The clean copy is written in its own thread: closing the app waits for the
+        # visible image, not for a second full-size encode
+        self._base_thread = threading.Thread(target=self._base_loop, name="imagenotes-base", daemon=True)
+        self._base_thread.start()
 
     # --- API -------------------------------------------------------------
     def submit(self, job: SaveJob) -> None:
@@ -212,6 +217,19 @@ class Saver(QObject):
                     self._busy = False
                     self._cond.notify_all()
 
+    def _base_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._base_jobs and not self._closing:
+                    self._cond.wait(0.2)
+                if self._closing and not self._base_jobs:
+                    return
+                job = self._base_jobs.pop(0)
+            try:
+                self._keep_base(job)
+            except Exception:
+                pass
+
     def _process(self, job: SaveJob) -> None:
         try:
             buffer = self._buffer
@@ -240,25 +258,35 @@ class Saver(QObject):
             storage.write_thumbnail(buffer, job.thumb)
             storage.write_sidecar(job.sidecar, Path(job.source) if job.source else None,
                                   job.annotations, job.key, title=job.title, baked=job.flat)
-            # One-time clean copy: from now on the notes stay editable even after
-            # the user deletes the original image
-            self._keep_base(job)
             self.saved.emit(job.key, True, str(job.work))
+            if storage.find_base(job.key) is None and not job.flat and job.base_file is not None:
+                # Queued, not written here: the clean copy is a second full encode
+                with self._cond:
+                    self._base_jobs.append(job)
+                    self._cond.notify_all()
         except Exception as exc:
             self.saved.emit(job.key, False, str(exc))
 
     @staticmethod
     def _keep_base(job: SaveJob) -> None:
-        if job.flat or job.base_file is None or job.base_file.exists():
+        if job.flat or job.base_file is None:
             return
         if storage.find_base(job.key) is not None:
             return
+        tmp = job.base_file.with_name(job.base_file.name + ".part")
         try:
             job.base_file.parent.mkdir(parents=True, exist_ok=True)
-            if not _write_image(job.base, job.base_file):
+            if not _write_image(job.base, tmp):
                 return
+            os.replace(tmp, job.base_file)   # a half-written base must never be picked up
         except Exception:
             pass      # a missing base only means the notes stay baked in
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
 
 
 def make_job(doc: Document) -> SaveJob:

@@ -492,6 +492,8 @@ def test_projects(app) -> None:
     wait_for(lambda: bool(saved), 30, app)
     saver.shutdown(5)
 
+    # the clean copy is written by a separate thread now
+    wait_for(lambda: storage.find_base(doc.key) is not None, 30, app)
     base = storage.find_base(doc.key)
     check("G1 a clean copy of the image is kept for later edits", base is not None, str(base))
 
@@ -697,6 +699,38 @@ def test_session(app) -> None:
     panel.hide()
 
 
+# J. closing a window with unsaved edits must not freeze the UI
+def test_closing(app) -> None:
+    tmp = ARTIFACTS / "closing"
+    tmp.mkdir(parents=True, exist_ok=True)
+    src = make_sample_image(tmp / "close.png", 3000, 2000)
+
+    settings = dict(config.DEFAULTS)
+    settings["update_checked_at"] = time.time()
+    window = MainWindow(settings, src)
+    window.resize(1000, 700)
+    window.show()
+    wait_for(lambda: window.canvas.document is not None, 40, app)
+
+    canvas = window.canvas
+    canvas.set_tool(TOOL_TEXT)
+    canvas.mousePressEvent(mouse_event(QEvent.Type.MouseButtonPress, QPointF(200, 200)))
+    canvas._editor.setText("zamykanie")
+    canvas.commit_edit()
+    app.processEvents()
+
+    doc = canvas.document
+    started = time.perf_counter()
+    window.close()
+    elapsed = time.perf_counter() - started
+    check("J1 closing does not block the window", elapsed < 0.5,
+          f"{elapsed * 1000:.0f} ms, still visible: {window.isVisible()}")
+
+    gone = wait_for(lambda: not window.isVisible() and not window.saver.has_pending(), 60, app)
+    check("J2 the window closes itself once the write is done",
+          gone and not window.saver.has_pending() and doc.work.exists())
+
+
 def main() -> int:
     big = "--no-big" not in sys.argv
     setup_temp_dirs()
@@ -711,6 +745,7 @@ def main() -> int:
     test_projects(app)
     test_updater()
     test_session(app)
+    test_closing(app)
     if big:
         test_big_image(app)
 

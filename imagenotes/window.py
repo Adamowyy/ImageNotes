@@ -10,7 +10,7 @@ from typing import Optional
 
 from PySide6.QtCore import QPoint, QTimer, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
-from PySide6.QtWidgets import QFileDialog, QInputDialog, QMainWindow, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QMainWindow, QMessageBox, QProgressDialog
 
 from . import config, document, storage, update_ui, updater
 from .canvas import TOOL_ARROW, TOOL_CHECK, TOOL_CROSS, TOOL_SELECT, TOOL_STROKE, TOOL_TEXT, CanvasWidget
@@ -50,6 +50,9 @@ class MainWindow(QMainWindow):
         self._download_thread = None
         self._pending_release: Optional[dict] = None
         self._pending_view: Optional[dict] = None
+        self._closing = False
+        self._closed_done = False
+        self._save_dialog: Optional[QProgressDialog] = None
 
         self._autosave = QTimer(self)
         self._autosave.setSingleShot(True)
@@ -164,6 +167,8 @@ class MainWindow(QMainWindow):
             self._refresh_bubble(reffresh=True)
         else:
             print(f"[ImageNotes] błąd zapisu ({key}): {message}")
+        if self._closing and not self.saver.has_pending():
+            self._finish_close()
 
     # --- opening images --------------------------------------------------
     def _remember_session(self) -> None:
@@ -538,17 +543,53 @@ class MainWindow(QMainWindow):
         else:
             self.showFullScreen()
 
+    def _needs_save(self) -> bool:
+        doc = self.canvas.document
+        return (doc is not None and doc.dirty) or self.saver.has_pending()
+
     def closeEvent(self, event) -> None:  # noqa: D102
+        if self._closing and not self._closed_done:
+            event.ignore()      # already saving; a second X must not stack dialogs
+            return
+        if self._closed_done or not self._needs_save():
+            self._close_window(event)
+            return
+        # Closing must not freeze the window: the save runs in its own thread and the
+        # app goes away when the write is done. A plain wait here showed up as
+        # "Not responding" on large maps.
+        event.ignore()
+        self._closing = True
         self.popup.hide()
         self._remember_session()
-        self._save_now()
-        if self.saver.has_pending():
-            self.setCursor(Qt.CursorShape.WaitCursor)
-            self.saver.shutdown(timeout=45.0)
-            self.unsetCursor()
         self.settings["window"] = [self.width(), self.height()]
         config.save_settings(self.settings)
+        self._save_dialog = QProgressDialog("Zapisuję zmiany\u2026", "", 0, 0, self)
+        self._save_dialog.setCancelButton(None)
+        self._save_dialog.setWindowTitle(config.APP_NAME)
+        self._save_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        self._save_dialog.setMinimumWidth(340)
+        self._save_dialog.setStyleSheet(update_ui.DIALOG_QSS)
+        self._save_dialog.show()
+        self._save_now()
+        QTimer.singleShot(180000, self._finish_close)   # escape hatch
+
+    def _close_window(self, event) -> None:
+        self.popup.hide()
+        self._remember_session()
+        self.settings["window"] = [self.width(), self.height()]
+        config.save_settings(self.settings)
+        self.saver.shutdown(timeout=3.0)
         super().closeEvent(event)
+
+    def _finish_close(self) -> None:
+        """The queue is empty (or we waited long enough): close for real"""
+        if self._closed_done:
+            return
+        self._closed_done = True
+        if self._save_dialog is not None:
+            self._save_dialog.close()
+            self._save_dialog = None
+        self.close()
 
     # --- helpers ---------------------------------------------------------
     def _raise(self) -> None:
