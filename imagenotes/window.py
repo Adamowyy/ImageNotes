@@ -50,6 +50,7 @@ class MainWindow(QMainWindow):
         self._download_thread = None
         self._pending_release: Optional[dict] = None
         self._pending_view: Optional[dict] = None
+        self._pending_relink = False
         self._export_thread = None
         self._closing = False
         self._closed_done = False
@@ -238,6 +239,10 @@ class MainWindow(QMainWindow):
         if view and str(view.get("key") or "") == doc.key:
             self.canvas.set_view(view.get("scale", 0), view.get("x", 0), view.get("y", 0))
             self._update_title()
+        if self._pending_relink:
+            self._pending_relink = False
+            doc.dirty = True          # rewrite the working copy from the clean original
+            self._autosave.start()
 
     def _show_baked_notice(self, doc) -> None:
         """An old working copy has its notes baked into pixels; offer the original"""
@@ -355,10 +360,13 @@ class MainWindow(QMainWindow):
             self, "Wskaż oryginalne zdjęcie (bez notatek)", start,
             f"Zdjęcia ({pattern});;Wszystkie pliki (*)",
         )
-        if not path:
-            return
-        source = Path(path)
-        if not source.exists():
+        if path:
+            self.relink_to(Path(path))
+
+    def relink_to(self, source: Path) -> None:
+        """Keep a private clean copy of `source` and reload the project on top of it"""
+        doc = self.canvas.document
+        if doc is None or not source.exists():
             return
         target = storage.base_path(doc.key, source.suffix)
         try:
@@ -367,6 +375,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self._warn(f"Nie udało się zapisać kopii oryginału:\n{exc}")
             return
+        self._pending_relink = True
         self._reload_document(source)
 
     def _reload_document(self, base_source: Path) -> None:

@@ -702,6 +702,98 @@ def test_session(app) -> None:
     panel.hide()
 
 
+# L. link a clean original, delete it at once, then restart and edit the old notes
+def test_relink_then_delete_original(app) -> None:
+    tmp = ARTIFACTS / "relink"
+    tmp.mkdir(parents=True, exist_ok=True)
+    src = make_sample_image(tmp / "oryginal.png", 1200, 800)
+
+    # an old project: note burned into the pixels, sidecar marks it baked
+    saver = Saver()
+    done: list = []
+    saver.saved.connect(lambda key, ok, message: done.append(ok))
+    img = QImage(str(src)).convertToFormat(QImage.Format.Format_ARGB32)
+    doc = Document(src, img, [
+        Annotation(kind=KIND_TEXT, p1=QPointF(150, 200), text="stara", size=64, color="#ff2d2d"),
+    ])
+    saver.submit(make_job(doc))
+    wait_for(lambda: bool(done), 30, app)
+    saver.shutdown(5)
+
+    burned = QImage(str(doc.work)).convertToFormat(QImage.Format.Format_ARGB32)
+    painter = QPainter(burned)
+    render_annotations(painter, doc.annotations)
+    painter.end()
+    burned.save(str(doc.work), "PNG")
+    storage.write_sidecar(doc.sidecar, None, [a.to_dict() for a in doc.annotations],
+                          doc.key, title="", baked=True)
+    src.unlink()
+
+    settings = dict(config.DEFAULTS)
+    settings["update_checked_at"] = time.time()
+    window = MainWindow(settings, doc.work)
+    window.resize(900, 700)
+    window.show()
+    wait_for(lambda: window.canvas.document is not None, 40, app)
+    old = window.canvas.document
+    check("L1 an old baked project opens as pixels",
+          old is not None and old.flat and len(old.legacy) == 1,
+          f"flat={old.flat if old else '?'}")
+
+    # point it at a clean original, then delete that original straight away
+    original = make_sample_image(tmp / "z_pulpitu.png", 1200, 800)
+    window.relink_to(original)
+    wait_for(lambda: window.canvas.document is not None and window.canvas.document is not old
+             and not window.canvas.document.flat, 60, app)
+    linked = window.canvas.document
+    check("L2 after linking the notes are objects again",
+          linked is not None and not linked.flat and len(linked.annotations) == 1,
+          f"notes={len(linked.annotations) if linked else '?'}")
+    original.unlink()                       # the original on the desktop goes away
+    window._save_now(force=True)
+    window.saver.flush(30)
+    window.close()
+    app.processEvents()
+
+    def reopen():
+        out: list = []
+        loader = ImageLoader(doc.work)
+        loader.loaded.connect(lambda d: out.append(d))
+        loader.failed.connect(lambda m: out.append(m))
+        loader.start()
+        wait_for(lambda: bool(out), 60, app)
+        return out[0] if out and isinstance(out[0], Document) else None
+
+    third = reopen()
+    check("L3 the notes survive restarts with no original on disk",
+          third is not None and not third.flat and len(third.annotations) == 1,
+          f"flat={third.flat if third else '?'} notes={len(third.annotations) if third else '?'}")
+
+    canvas = CanvasWidget()
+    canvas.resize(800, 600)
+    canvas.show()
+    canvas.set_document(third)
+    before = len(third.annotations)
+    canvas.set_tool(TOOL_ERASE)
+    point = canvas.to_screen(QPointF(200, 220))
+    canvas.mousePressEvent(mouse_event(QEvent.Type.MouseButtonPress, point))
+    canvas.mouseReleaseEvent(mouse_event(QEvent.Type.MouseButtonRelease, point))
+    check("L4 the eraser still works on those notes", len(third.annotations) == before - 1,
+          f"{len(third.annotations)} left")
+
+    finisher = Saver()
+    finished: list = []
+    finisher.saved.connect(lambda key, ok, message: finished.append(ok))
+    third.dirty = True
+    finisher.submit(make_job(third))
+    wait_for(lambda: bool(finished), 30, app)
+    finisher.shutdown(10)
+    fourth = reopen()
+    check("L5 the erased note stays erased after another restart",
+          fourth is not None and not fourth.annotations and not fourth.legacy,
+          f"notes={len(fourth.annotations) if fourth else '?'} legacy={len(fourth.legacy) if fourth else '?'}")
+
+
 # K. notes stay editable for ever: no baked pictures, no clones after a restart
 def test_notes_editable(app) -> None:
     tmp = ARTIFACTS / "editable"
@@ -817,6 +909,7 @@ def main() -> int:
     test_updater()
     test_session(app)
     test_notes_editable(app)
+    test_relink_then_delete_original(app)
     test_closing(app)
     if big:
         test_big_image(app)
