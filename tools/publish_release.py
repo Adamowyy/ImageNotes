@@ -1,8 +1,9 @@
-"""Publish a GitHub release with the built ImageNotes.exe and the portable ZIP."""
+"""Publishes a GitHub release with the built exe and the portable ZIP"""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +33,17 @@ The exe is not code-signed, so SmartScreen shows "unknown publisher": More info 
 
 def gh(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["gh", *args], capture_output=True, text=True)
+
+
+def write_checksums(paths: list) -> list:
+    """Write a .sha256 next to every asset; the updater checks it before swapping"""
+    sums = []
+    for path in paths:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        sum_file = path.with_name(path.name + ".sha256")
+        sum_file.write_text(f"{digest}  {path.name}\n", encoding="utf-8")
+        sums.append(sum_file)
+    return sums
 
 
 def main() -> int:
@@ -75,8 +87,9 @@ def main() -> int:
     if not assets:
         print("error: nothing to upload in dist/")
         return 1
+    assets += write_checksums(assets)      # the built-in updater verifies these
     for path in assets:
-        print(f"  {path.name}: {path.stat().st_size / 1024 / 1024:.1f} MB")
+        print(f"  {path.name}: {path.stat().st_size / 1024 / 1024:.2f} MB")
 
     exists = gh("release", "view", args.tag).returncode == 0
 
@@ -109,7 +122,7 @@ def main() -> int:
 
 
 def shutil_which(program: str) -> str:
-    """Find a program in PATH without importing shutil (the name clashes with a local variable)."""
+    """Finds a program in PATH without shutil, whose name clashes with a variable"""
     import shutil
 
     return shutil.which(program) or ""

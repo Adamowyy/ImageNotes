@@ -1,4 +1,4 @@
-"""Build a standalone ImageNotes.exe (PyInstaller) for someone who has no Python."""
+"""Builds the standalone ImageNotes.exe and the portable ZIP with PyInstaller"""
 
 from __future__ import annotations
 
@@ -77,8 +77,8 @@ Author: Adam Warzecha. MIT licence - see the repository for details.
 VERSION_INFO = """\\
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 0, 0),
-    prodvers=(1, 0, 0, 0),
+    filevers={version_tuple},
+    prodvers={version_tuple},
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -92,19 +92,26 @@ VSVersionInfo(
         '040904B0',
         [StringStruct('CompanyName', 'Adam Warzecha'),
          StringStruct('FileDescription', 'ImageNotes - annotate images and large maps'),
-         StringStruct('FileVersion', '1.0.0'),
+         StringStruct('FileVersion', '{version}'),
          StringStruct('InternalName', 'ImageNotes'),
          StringStruct('LegalCopyright', 'Copyright (c) 2026 Adam Warzecha'),
          StringStruct('LegalTrademarks', 'ImageNotes'),
          StringStruct('OriginalFilename', 'ImageNotes.exe'),
          StringStruct('ProductName', 'ImageNotes'),
-         StringStruct('ProductVersion', '1.0.0'),
+         StringStruct('ProductVersion', '{version}'),
          StringStruct('Comments', 'MIT licensed. Author: Adam Warzecha.')])
     ]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]
 )
 """
+
+
+def version_info_text() -> str:
+    """exe properties follow config.VERSION, so a release cannot ship a stale number"""
+    parts = [int(p) for p in config.VERSION.split(".") if p.isdigit()][:3]
+    parts += [0] * (3 - len(parts))
+    return VERSION_INFO.format(version=config.VERSION, version_tuple=tuple(parts) + (0,))
 
 
 def check_pyinstaller() -> str:
@@ -126,16 +133,18 @@ def build(onefile: bool) -> Path:
 
     entry = BUILD / "_entry.py"
     BUILD.mkdir(parents=True, exist_ok=True)
+    # No sys.path tricks here: the frozen build must import its own bundled copy
+    # of the package. Adding PROJECT_ROOT made the exe read the sources from disk,
+    # so a code change broke the exe with a ModuleNotFoundError instead of being
+    # simply absent from it.
     entry.write_text(
-        "import sys, os\n"
-        f"sys.path.insert(0, r'{PROJECT_ROOT}')\n"
         "from imagenotes.app import main\n"
         "raise SystemExit(main())\n",
         encoding="utf-8",
     )
 
     version_file = BUILD / "version_info.txt"
-    version_file.write_text(VERSION_INFO, encoding="utf-8")
+    version_file.write_text(version_info_text(), encoding="utf-8")
 
     command = [
         sys.executable, "-m", "PyInstaller",
@@ -164,7 +173,7 @@ def build(onefile: bool) -> Path:
 
 
 def package(exe: Path, onefile: bool) -> Path:
-    """Build the ZIP to hand over: the exe (or the whole folder) plus a readme."""
+    """Build the ZIP to hand over: the exe (or the whole folder) plus a readme"""
     zip_path = DIST / f"{config.APP_NAME}-{config.VERSION}-win64-portable.zip"
     if zip_path.exists():
         zip_path.unlink()
