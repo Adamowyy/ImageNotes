@@ -68,13 +68,13 @@ Your original image is only ever read. Everything else goes into `workspace/`:
   longer move.
 - `.thumbs/`: thumbnails for the recent-images bubble.
 
-Need a picture with the notes drawn on it (to send someone, for example)? Use
-**Zapisz kopię z notatkami** (`Ctrl+E`, the download button in the panel): it
-writes a separate file and leaves the working copy clean.
+Need a picture with the notes drawn on it (to send someone, for example)? The
+download button in the panel (`Ctrl+E`) writes a separate file and leaves the
+working copy clean.
 
 Projects saved by older versions do have the notes burned into the image. They
-open read-only for those old notes (the title says `(+N wypalone)`) and offer
-*Wskaż oryginał…* to link a clean image again; new notes work normally.
+open read-only for those old notes (the title says how many are burned in) and
+offer linking a clean original again; new notes work normally.
 
 Running from source, `workspace/` and `settings.json` sit in the project
 directory. The packaged exe keeps them next to itself, except when it sits in
